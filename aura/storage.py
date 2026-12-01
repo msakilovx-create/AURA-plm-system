@@ -90,18 +90,48 @@ def _ensure_shape(doc: dict) -> dict:
     return base
 
 
-def load_document(path: str | Path, username: str | None = None, key: bytes | None = None) -> dict:
-    text = Path(path).read_text(encoding="utf-8")
-    from .auth import decrypt_document, is_encrypted, peek_owner
+def load_document(path: str | Path, username: str | None = None, key: bytes | None = None, *,
+                  progress=None, project_index=False, expected_revision=None) -> dict:
+    from .auth import decrypt_document, encrypted_document_chunks, is_encrypted, peek_owner, read_encrypted_document
+    from .workspace_format import LEGACY_STREAM_THRESHOLD, MAGIC, SnapshotNumberOverflow, parse_snapshot, snapshot_chunks
 
-    if is_encrypted(text):
-        owner = peek_owner(text)
-        if username and owner and owner.casefold() != username.casefold():
-            raise PermissionError(f"Файл принадлежит пользователю «{owner}».")
-        if not username or not key:
-            raise PermissionError("Чтобы открыть файл, войдите в аккаунт.")
-        text = decrypt_document(text, username, key)
-    raw = json.loads(text)
+    path = Path(path)
+    if path.suffix.lower() == ".sqlite3":
+        from .workspace_db import load
+
+        return normalize_document(load(path, username, key, progress=progress, project_index=project_index,
+                                       expected_revision=expected_revision))
+    with path.open("rb") as stream:
+        size = path.stat().st_size
+        compact = stream.peek(len(MAGIC) + 1).startswith(MAGIC + b"\n")
+        if compact:
+            stream.read(len(MAGIC) + 1)
+            chunks = snapshot_chunks(stream, username, key)
+        elif size >= LEGACY_STREAM_THRESHOLD:
+            chunks = encrypted_document_chunks(stream, username, key)
+            if chunks is None:
+                stream.seek(0)
+                chunks = iter(lambda: stream.read(1024 * 1024), b"")
+        else:
+            chunks = None
+            payload = read_encrypted_document(stream, username, key)
+            if payload is None:
+                stream.seek(0)
+                text = stream.read().decode("utf-8")
+                if is_encrypted(text):
+                    if not username or not key:
+                        raise PermissionError("Чтобы открыть файл, войдите в аккаунт.")
+                    text = decrypt_document(text, username, key)
+                payload = text
+            raw = json.loads(payload)
+        if chunks is not None:
+            if progress and size:
+                chunks = _report_read_progress(chunks, stream, size, progress)
+            try:
+                raw = parse_snapshot(chunks, fast=compact)
+            except SnapshotNumberOverflow:
+                stream.seek(len(MAGIC) + 1)
+                raw = parse_snapshot(snapshot_chunks(stream, username, key))
     doc = normalize_document(raw)
     owner = doc.get("owner")
     if owner and username and str(owner).casefold() != username.casefold():
@@ -111,18 +141,60 @@ def load_document(path: str | Path, username: str | None = None, key: bytes | No
     return doc
 
 
-def save_document(path: str | Path, doc: dict, username: str | None = None, key: bytes | None = None) -> None:
+def _report_read_progress(chunks, stream, size, progress):
+    previous = 0
+    for chunk in chunks:
+        percent = min(99, stream.tell() * 100 // size)
+        if percent > previous:
+            progress(f"Читаем рабочую область · {percent}%")
+            previous = percent
+        yield chunk
+
+
+def save_document(path: str | Path, doc: dict, username: str | None = None, key: bytes | None = None,
+                  *, compact: bool = False, before_replace=None) -> None:
+    if Path(path).suffix.lower() == ".sqlite3":
+        raise ValueError("Для экспорта документа выберите файл .json.")
+    if username:
+        from .auth import can_edit
+
+        if not can_edit({"username": username}):
+            raise PermissionError("Для этой учётной записи разрешён только просмотр.")
     payload = normalize_document(doc)
+    from .workspace_db import materialize_projects
+
+    materialize_projects(payload)
     if username:
         payload["owner"] = username
-    raw = json.dumps(payload, ensure_ascii=False, indent=2)
-    if username and key:
-        from .auth import encrypt_document
+    # Replace only a complete file so interrupted autosave preserves the last copy.
+    import os
+    import tempfile
 
-        text = encrypt_document(raw, username, key)
-    else:
-        text = raw
-    Path(path).write_text(text, encoding="utf-8")
+    target = Path(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w+b", dir=target.parent,
+                                         prefix=target.name + ".", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            if compact and username and key:
+                from .workspace_format import write_snapshot
+
+                write_snapshot(stream, payload, username, key)
+            else:
+                text = json.dumps(payload, ensure_ascii=False, indent=2)
+                if username and key:
+                    from .auth import encrypt_document
+
+                    text = encrypt_document(text, username, key)
+                stream.write(text.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if before_replace:
+            before_replace()
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def merge_document(target: dict, incoming: dict) -> None:

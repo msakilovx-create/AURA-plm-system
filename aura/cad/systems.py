@@ -85,13 +85,23 @@ CAD_SYSTEMS: tuple[CadSystem, ...] = (
         id="nx",
         name="Siemens NX",
         slot="native",
-        part_ext=(".prt",),
+        part_ext=(".prt", ".jt"),
         assembly_ext=(".prt",),
         drawing_ext=(),
         processes=("ugraf.exe", "ugs_router.exe"),
         registry_hints=("Siemens NX", "Unigraphics NX"),
         progids=(),
         exes=("ugraf.exe",),
+    ),
+    CadSystem(
+        id="fusion",
+        name="Fusion 360",
+        slot="native",
+        part_ext=(".f3d",),
+        assembly_ext=(".f3z",),
+        processes=("Fusion360.exe", "Autodesk Fusion.exe"),
+        registry_hints=("Autodesk Fusion",),
+        exes=("Fusion360.exe",),
     ),
     CadSystem(
         id="catia",
@@ -206,12 +216,48 @@ def _norm_ext(path: str | Path) -> str:
     return suffix
 
 
+def looks_like_nx_prt(path: str | Path) -> bool:
+    """Отличить бинарный NX .prt от ASCII Creo .prt."""
+    p = Path(path)
+    try:
+        with p.open("rb") as stream:
+            chunk = stream.read(12000)
+        head = chunk[:256]
+    except OSError:
+        return False
+    if head.startswith(b"#UGC") or b"#UGC:" in head[:80] or head.startswith(b"#.PRT"):
+        return False
+    if b"Unigraphics" in chunk or b"Siemens NX" in chunk or b"UGPART" in chunk:
+        return True
+    if b"\x00" in head[:80] and (b"UGC" in chunk or b"NX" in chunk[:400] or b"prt" in chunk[:400].lower()):
+        return True
+    return b"\x00" in head[:64]
+
+
+def _prt_looks_like_assembly(path: str | Path) -> bool:
+    p = Path(path)
+    try:
+        with p.open("rb") as stream:
+            data = stream.read(500000)
+    except OSError:
+        return False
+    text = data.decode("latin-1", errors="ignore")
+    if text.count("^") >= 2:
+        return True
+    low = data.lower()
+    return low.count(b".prt") >= 3
+
+
 def classify_cad_file(path: str | Path) -> tuple[CadSystem | None, str]:
     """Вернуть (система, 'part'|'assembly'|'drawing'|'other')."""
     ext = _norm_ext(path)
     if ext == ".pdf":
         return None, "drawing"
-    # Более специфичные системы раньше общих .prt/.asm/.dwg
+    if ext == ".prt":
+        if looks_like_nx_prt(path):
+            kind = "assembly" if _prt_looks_like_assembly(path) else "part"
+            return _BY_ID["nx"], kind
+        return _BY_ID["creo"], "part"
     preferred = (
         "solidworks",
         "kompas",
@@ -255,8 +301,9 @@ def slot_for_path(path: str | Path) -> str:
 
 def file_dialog_filter() -> list[tuple[str, str]]:
     items = [
-        ("CAD и STEP", "*.sldasm;*.sldprt;*.slddrw;*.a3d;*.m3d;*.cdw;*.iam;*.ipt;*.step;*.stp;*.CATProduct;*.CATPart;*.FCStd;*.par;*.asm"),
+        ("CAD и STEP", "*.sldasm;*.sldprt;*.slddrw;*.a3d;*.m3d;*.cdw;*.iam;*.ipt;*.prt;*.jt;*.step;*.stp;*.CATProduct;*.CATPart;*.FCStd;*.par;*.asm"),
         ("SolidWorks", "*.sldasm;*.sldprt;*.slddrw"),
+        ("Siemens NX", "*.prt;*.jt"),
         ("КОМПАС-3D", "*.a3d;*.m3d;*.cdw;*.spw;*.frw"),
         ("Inventor", "*.iam;*.ipt;*.idw"),
         ("STEP", "*.step;*.stp"),

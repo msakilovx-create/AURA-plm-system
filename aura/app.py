@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import Future
+from functools import wraps
+from queue import Empty, SimpleQueue
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from pathlib import Path
@@ -11,7 +14,6 @@ from . import __app_name__, __version__
 from .model import (
     STATUS_LABELS,
     STATUS_MARKS,
-    assembly_matches,
     checklist_stats,
     delete_node,
     duplicate_node,
@@ -27,6 +29,7 @@ from .model import (
     new_part,
     new_project,
     new_worker,
+    node_checklist,
     next_status,
     node_labor_cost,
     node_material_cost,
@@ -34,7 +37,6 @@ from .model import (
     node_unit_cost,
     product_types,
     project_labor_cost,
-    project_matches,
     project_material_cost,
     project_total_cost,
     seed_document,
@@ -43,12 +45,14 @@ from .model import (
     workers_pay_sum,
 )
 from .cad.detect import detect_cad_systems
-from .cad.importing import attach_cad_file, import_from_running_cad
+from .cad.importing import attach_cad_file
 from .cad.systems import file_dialog_filter
-from .cad_ui import build_cad_card, open_cad_hub, open_node_cad
+from .cad_ui import build_cad_card, calculate_node_mass, open_cad_hub, open_node_cad
+from .clipboard import install_text_clipboard
 from .media import load_preview, node_model_path, node_photo_path, placeholder_icon
 from .view3d import cached_mesh_path, draw_mesh_preview, load_model, load_stl, open_model
 from .storage import JSON_FILTER, load_document, merge_document, save_document
+from .workspace_db import WorkspaceConflict, is_deferred, materialize_projects
 from .theme import (
     CMD_BG,
     DANGER,
@@ -79,6 +83,15 @@ from .theme import (
 
 KIND_ICONS = {"project": "📁", "assembly": "🧩", "part": "🔧"}
 KIND_TITLES = {"project": "Проект", "assembly": "Сборка", "part": "Деталь"}
+
+
+def requires_edit(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if not self.require_edit():
+            return False
+        return method(self, *args, **kwargs)
+    return guarded
 
 
 def _parse_custom_checklist(raw: str) -> list:
@@ -149,6 +162,7 @@ class Scrollable(ttk.Frame):
 class AuraApp:
     def __init__(self):
         self.root = tk.Tk()
+        install_text_clipboard(self.root)
         self.root.title(__app_name__)
         self.root.geometry("1280x800")
         self.root.minsize(960, 600)
@@ -167,6 +181,11 @@ class AuraApp:
         self._preview_images = []
         self.user: dict | None = None
         self._file_key: bytes | None = None
+        self._autosave_job = None
+        self._workspace_ids = set()
+        self._workspace_snapshot = {}
+        self._workspace_name_edits = {}
+        self._workspace_other_edits = False
 
         self._setup_style()
         self._ui_ready = False
@@ -183,30 +202,191 @@ class AuraApp:
             w.destroy()
         self.root.geometry("1280x800")
         self.root.minsize(960, 600)
-        self._apply_session(session)
+        frame = ttk.Frame(self.root, padding=24)
+        frame.place(relx=0.5, rely=0.5, anchor="center")
+        label = ttk.Label(frame, text="Открываем рабочую область аккаунта…")
+        label.pack(pady=(0, 12))
+        progress = ttk.Progressbar(frame, mode="indeterminate", length=290)
+        progress.pack()
+        progress.start(15)
+        result = Future()
+        updates = SimpleQueue()
+        snapshot_state = {}
+        vault_window = None
+
+        def open_files():
+            nonlocal vault_window
+            from .vault_files_ui import VaultFilesPanel
+
+            if vault_window is None or not vault_window.winfo_exists():
+                vault_window = tk.Toplevel(self.root)
+                vault_window.title("Файлы хранилища AURA")
+                vault_window.geometry("870x570")
+                ttk.Label(vault_window, text="Файлы доступны, пока загружается полный состав проектов.",
+                          padding=10).pack(anchor="w")
+                VaultFilesPanel(vault_window, self, username=session["user"]["username"]).pack(fill="both", expand=True)
+            vault_window.lift()
+
+        ttk.Button(frame, text="Открыть файлы хранилища", command=open_files).pack(pady=(12, 0))
+
+        def restore():
+            try:
+                from .workspace import load_account_workspace
+
+                result.set_result(load_account_workspace(
+                    session["user"], session["key"], updates.put, snapshot_state=snapshot_state
+                ))
+            except Exception as exc:
+                result.set_exception(exc)
+
+        def finish():
+            message = None
+            try:
+                while True:
+                    message = updates.get_nowait()
+            except Empty:
+                pass
+            if message is not None:
+                label.configure(text=message)
+            if not result.done():
+                self.root.after(100, finish)
+                return
+            frame.destroy()
+            if result.exception() is not None and vault_window is not None and vault_window.winfo_exists():
+                vault_window.destroy()
+            self._workspace_snapshot = snapshot_state
+            self._finish_login(session, result)
+
+        threading.Thread(target=restore, daemon=True).start()
+        self.root.after(100, finish)
+
+    def _finish_login(self, session: dict, result: Future):
+        try:
+            doc, path, warnings, save_error = result.result()
+        except Exception as exc:
+            messagebox.showerror(__app_name__, f"Не удалось открыть данные аккаунта:\n{exc}\n\nСохранённые данные не изменены.")
+            from .login import mount_login
+            self.user = None
+            self._file_key = None
+            mount_login(self.root, self._after_login)
+            return
+        self.user = session["user"]
+        self._file_key = session["key"]
+        self.doc = doc
+        self.path = path
+        self.search_query = ""
+        selected = (doc.get("selection") or {}).get("projectId")
+        if selected and is_deferred(find_project(doc, selected)):
+            self.doc["selection"] = {}
+        self._workspace_ids = {p["id"] for p in doc.get("projects") or []}
+        self._workspace_name_edits = {}
+        self._workspace_other_edits = bool(save_error)
         self._build_menu()
         self._build_ui()
         self._bind_keys()
         self._ui_ready = True
         self.refresh_all()
         self._set_dirty(False)
+        self._enable_assembly_drop()
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
+        if warnings:
+            messagebox.showwarning(__app_name__, "Не удалось прочитать некоторые файлы:\n" + "\n".join(warnings[:10]))
+        if save_error:
+            self._set_dirty(True)
+            messagebox.showwarning(__app_name__, f"Не удалось сохранить найденные изменения:\n{save_error}", parent=self.root)
 
-    def _apply_session(self, session: dict):
-        from .vault import init_vault, set_vault_root
+    def can_edit(self):
+        from .auth import can_edit
+        return can_edit(self.user)
 
+    def require_edit(self):
+        if self.can_edit():
+            return True
+        messagebox.showinfo(__app_name__, "Для этой учётной записи разрешён только просмотр. Права изменяет администратор.")
+        return False
+
+    def _cancel_autosave(self):
+        if self._autosave_job is not None:
+            self.root.after_cancel(self._autosave_job)
+            self._autosave_job = None
+
+    def _save_workspace(self):
+        self._cancel_autosave()
+        if not self.can_edit():
+            return False
         from .auth import user_vault_root
+        from .workspace import persist_workspace, save_workspace_names, save_workspace_snapshot, workspace_path
 
-        self.user = session["user"]
-        self._file_key = session["key"]
-        name = self.user.get("username") or ""
-        self.doc = empty_document()
-        self.doc["owner"] = name
-        set_vault_root(self.doc, user_vault_root(name))
-        init_vault(Path(self.doc["vault"]["root"]))
-        self.path = None
+        try:
+            username = self.user["username"]
+            root = user_vault_root(username)
+            snapshot = workspace_path(root, username)
+            state = getattr(self, "_workspace_snapshot", {})
+            rebased = False
+            if snapshot in state:
+                try:
+                    state[snapshot] = save_workspace_snapshot(snapshot, username, self._file_key, self.doc, state[snapshot])
+                except WorkspaceConflict:
+                    edits = self._workspace_name_edits
+                    if self._workspace_other_edits or not edits:
+                        raise
+                    self.doc, state[snapshot] = save_workspace_names(
+                        snapshot, username, self._file_key, edits, self.doc.get("selection") or {}
+                    )
+                    rebased = True
+            else:
+                persist_workspace(root, username, self._file_key, self.doc, self._workspace_ids)
+            self._workspace_ids = {p["id"] for p in self.doc.get("projects") or []}
+            self._workspace_name_edits = {}
+            self._workspace_other_edits = False
+            if rebased:
+                self.refresh_all()
+            return True
+        except Exception as exc:
+            messagebox.showerror(__app_name__, f"Не удалось автоматически сохранить проекты:\n{exc}")
+            return False
+
+    def _autosave_workspace(self):
+        if self._save_workspace():
+            self.status_dirty.configure(text="Сохранено в аккаунте")
+
+    def open_account_permissions(self):
+        from .auth import find_user, load_users, set_edit_permission
+
+        if (find_user((self.user or {}).get("username", "")) or {}).get("role") != "admin":
+            messagebox.showinfo(__app_name__, "Права доступа назначает администратор.")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Учётные записи — права доступа")
+        win.transient(self.root)
+        win.grab_set()
+        listing = ttk.Treeview(win, columns=("name", "access"), show="headings", selectmode="browse")
+        listing.heading("name", text="Учётная запись")
+        listing.heading("access", text="Доступ")
+        listing.pack(fill="both", expand=True, padx=12, pady=12)
+
+        def reload():
+            listing.delete(*listing.get_children())
+            for record in load_users().get("users") or []:
+                admin = record.get("role") == "admin"
+                listing.insert("", "end", iid=record["username"], values=(record["username"],
+                               "Администратор" if admin else ("Редактирование" if record.get("canEdit", True) else "Только просмотр")))
+
+        def assign(allowed):
+            selected = listing.selection()
+            if not selected:
+                return
+            try:
+                set_edit_permission(self.user["username"], selected[0], allowed)
+            except (PermissionError, ValueError) as exc:
+                messagebox.showerror(__app_name__, str(exc), parent=win)
+            reload()
+
+        ttk.Button(win, text="Разрешить редактирование", command=lambda: assign(True)).pack(padx=12, pady=4)
+        ttk.Button(win, text="Только просмотр", command=lambda: assign(False)).pack(padx=12, pady=(4, 12))
+        reload()
 
     # ------------------------------------------------------------------ UI
     def _setup_style(self):
@@ -224,10 +404,11 @@ class AuraApp:
         file_menu.add_command(label="Сохранить", command=self.file_save, accelerator="Ctrl+S")
         file_menu.add_command(label="Сохранить как…", command=self.file_save_as, accelerator="Ctrl+Shift+S")
         file_menu.add_separator()
+        self._add_cad_export_menu(file_menu)
         file_menu.add_command(label="Экспорт иерархии в Excel…", command=self.export_hierarchy_excel)
         file_menu.add_command(label="Экспорт корзины в Excel…", command=self.export_cart_excel)
         file_menu.add_separator()
-        file_menu.add_command(label="Хранилище файлов…", command=self.choose_vault)
+        file_menu.add_command(label="Место сохранения…", command=self.choose_vault)
         file_menu.add_command(label="Открыть хранилище", command=self.open_vault_folder)
         file_menu.add_separator()
         file_menu.add_command(label="Выход", command=self.on_close)
@@ -254,17 +435,27 @@ class AuraApp:
         cad_menu.add_separator()
         cad_menu.add_command(label="Выгрузить файл сборки…", command=self.cad_import_file)
         cad_menu.add_command(label="Выгрузить папку проекта…", command=self.cad_import_folder)
-        cad_menu.add_command(label="Забрать из запущенной CAD", command=self.cad_grab_running)
+        cad_menu.add_command(label="Импорт из CAD…", command=self.cad_grab_running)
         cad_menu.add_command(label="Выгрузить из Teamcenter…", command=self.cad_import_teamcenter)
         cad_menu.add_separator()
         cad_menu.add_command(label="Открыть узел в CAD", command=self.cad_open_selected)
+        cad_menu.add_command(label="Отправить модель в Quest", command=self.send_to_quest)
+        cad_menu.add_command(label="Просмотр CAD на ПК", command=self.preview_cad_model)
+        cad_menu.add_command(label="Отправить открытую модель NX в Quest", command=self.send_live_nx_to_quest)
+        cad_menu.add_command(label="Отправить открытую модель SOLIDWORKS в Quest", command=self.send_live_sw_to_quest)
+        cad_menu.add_command(label="Отправить файл в Quest…", command=self.send_file_to_quest)
+        cad_menu.add_command(label="Quest · Следить за ПК (SOLIDWORKS)", command=self.open_quest_follow)
         cad_menu.add_command(label="Открыть в выбранной CAD…", command=self.cad_open_with)
         cad_menu.add_command(label="Папка узла в хранилище", command=self.open_node_vault)
         menubar.add_cascade(label="CAD", menu=cad_menu)
 
         acc_menu = tk.Menu(menubar, tearoff=0)
+        from .usb_keys_ui import open_key_manager
+
+        acc_menu.add_command(label="Флешки-ключи…", command=lambda: open_key_manager(self))
         acc_menu.add_command(label="Сменить пароль…", command=self.change_password)
         acc_menu.add_command(label="Запросы на удаление…", command=self.open_delete_requests)
+        acc_menu.add_command(label="Учётные записи и права…", command=self.open_account_permissions)
         acc_menu.add_separator()
         acc_menu.add_command(label="Выйти из аккаунта", command=self.logout)
         menubar.add_cascade(label="Аккаунт", menu=acc_menu)
@@ -335,10 +526,12 @@ class AuraApp:
         v_sep(inner).pack(side="left", fill="y")
         command_group(inner, "CAD", [
             ("🔗", "Связь", self.open_cad_hub),
+            ("⇩", "Из CAD", self.cad_grab_running),
             ("⬇", "Файл", self.cad_import_file),
             ("📦", "Папка", self.cad_import_folder),
             ("▣", "Тимц.", self.cad_import_teamcenter),
             ("▶", "В CAD", self.cad_open_selected),
+            ("◇", "В Quest", self.send_to_quest),
             ("🗂", "Хран.", self.open_node_vault),
         ]).pack(side="left")
         tk.Frame(self.root, bg="#A8B0B8", height=1).pack(fill="x")
@@ -356,7 +549,10 @@ class AuraApp:
         tk.Label(search_row, text="⌕", bg=FM_BG, fg=DIM, font=("Segoe UI", 11)).pack(side="left")
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self.on_search())
-        ttk.Entry(search_row, textvariable=self.search_var).pack(side="left", fill="x", expand=True, padx=(6, 0))
+        search_entry = ttk.Entry(search_row, textvariable=self.search_var)
+        search_entry.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        search_entry.bind("<Return>", lambda _e: "break")
+        search_entry.bind("<KP_Enter>", lambda _e: "break")
 
         tree_wrap = tk.Frame(side, bg=FM_BG)
         tree_wrap.pack(fill="both", expand=True, padx=1, pady=(0, 1))
@@ -365,8 +561,18 @@ class AuraApp:
         self.tree.configure(yscrollcommand=yscroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         yscroll.pack(side="right", fill="y")
+        self._drop_hint = tk.Label(
+            tree_wrap,
+            text="Перетащите сюда сборку\nили папку проекта\n\nAURA создаст проект,\nразберёт подсборки и детали\nи скопирует файлы в хранилище",
+            bg=FM_BG,
+            fg=DIM,
+            font=("Segoe UI", 9),
+            justify="center",
+            wraplength=220,
+        )
         self.tree.tag_configure("project", font=("Segoe UI", 9, "bold"))
         self.tree.bind("<<TreeviewSelect>>", self.on_tree_select)
+        self.tree.bind("<<TreeviewOpen>>", self.on_tree_open)
         self.tree.bind("<Button-3>", self.on_tree_menu)
         self.tree.bind("<Delete>", lambda _e: self.delete_selected())
 
@@ -382,8 +588,17 @@ class AuraApp:
         self.tab_check = ttk.Frame(self.tabs, style="PM.TFrame")
         self.tab_bom = ttk.Frame(self.tabs, style="PM.TFrame")
         self.tabs.add(self.tab_data, text="Параметры")
+        from .documents_ui import DocumentPanel
+
+        self.tab_spec = DocumentPanel(self.tabs, self, "spec")
+        self.tab_scheme = DocumentPanel(self.tabs, self, "scheme")
+        self.tabs.add(self.tab_spec, text="Спецификация")
+        self.tabs.add(self.tab_scheme, text="Схема деления")
         self.tabs.add(self.tab_check, text="Чек-лист")
         self.tabs.add(self.tab_bom, text="Состав")
+        from .vault_files_ui import VaultFilesPanel
+        self.tab_files = VaultFilesPanel(self.tabs, self)
+        self.tabs.add(self.tab_files, text="Все файлы хранилища")
 
         self._build_checklist_tab()
         self._build_bom_tab()
@@ -398,6 +613,9 @@ class AuraApp:
         self.status_file.pack(side="left", padx=10, pady=3)
         self.status_dirty = tk.Label(status, text="", bg=STATUS_BG, fg=SW_ORANGE, font=("Segoe UI", 8, "bold"))
         self.status_dirty.pack(side="right", padx=10)
+        self.status_vault = tk.Label(status, text="", bg=STATUS_BG, fg=DIM, font=("Segoe UI", 8), cursor="hand2")
+        self.status_vault.pack(side="right", padx=10)
+        self.status_vault.bind("<Button-1>", lambda _e: self.choose_vault())
 
         self.ctx = tk.Menu(self.root, tearoff=0)
 
@@ -456,8 +674,15 @@ class AuraApp:
         self.bom_tree.pack(side="left", fill="both", expand=True)
         by.pack(side="right", fill="y")
         self.bom_tree.bind("<Double-1>", self.on_bom_open)
+        self.tabs.bind("<<NotebookTabChanged>>", self._refresh_visible_bom, add="+")
+        self._bom_pending = None
 
     def _bind_keys(self):
+        for seq in ("<Return>", "<KP_Enter>"):
+            try:
+                self.root.unbind(seq)
+            except tk.TclError:
+                pass
         self.root.bind("<Control-n>", lambda _e: self.file_new())
         self.root.bind("<Control-o>", lambda _e: self.file_open())
         self.root.bind("<Control-s>", lambda _e: self.file_save())
@@ -469,27 +694,48 @@ class AuraApp:
         self.dirty = value
         mark = "Требуется сохранение" if value else ""
         self.status_dirty.configure(text=mark)
-        self.status_ready.configure(text="Изменено" if value else "Готово", fg=SW_ORANGE if value else OK)
+        self.status_ready.configure(text=("Изменено" if value else "Готово") if self.can_edit() else "Только просмотр", fg=SW_ORANGE if value else OK)
         name = self.path.name if self.path else "без имени"
         star = "*" if value else ""
         user = (self.user or {}).get("username") or ""
         who = f" — {user}" if user else ""
         self.root.title(f"{star}{name}{who} — {__app_name__}")
 
-    def mark_dirty(self):
-        if self._building:
+    def mark_dirty(self, *, name_edit=None):
+        if self._building or not self.can_edit():
             return
+        if name_edit is None:
+            self._workspace_other_edits = True
+        else:
+            field, before, value = name_edit
+            edits = self._workspace_name_edits
+            original = edits.get(field, (before, before))[0]
+            edits[field] = (original, value)
         self._set_dirty(True)
         self.update_header_cost()
         self.update_status_file()
+        self._cancel_autosave()
+        self._autosave_job = self.root.after(800, self._autosave_workspace)
 
     def update_status_file(self):
         if self.path:
             self.status_file.configure(text=str(self.path))
         else:
             self.status_file.configure(text="Файл не сохранён")
+        if getattr(self, "status_vault", None):
+            from .vault import vault_root
+
+            self.status_vault.configure(text="Сохранение: " + str(vault_root(self.doc)))
 
     def confirm_discard(self) -> bool:
+        if getattr(self, "_cad_import_busy", False):
+            messagebox.showinfo(__app_name__, "Дождитесь завершения импорта CAD.")
+            return False
+        if self.dirty and self.can_edit():
+            if not self._save_workspace():
+                return False
+            self._set_dirty(False)
+            return True
         if not self.dirty:
             return True
         ans = messagebox.askyesnocancel(
@@ -508,6 +754,10 @@ class AuraApp:
         return {"username": name, "key": self._file_key} if name and self._file_key else {}
 
     def _reset_doc(self, doc: dict) -> dict:
+        self._workspace_ids = set()
+        self._workspace_snapshot = {}
+        self._workspace_name_edits = {}
+        self._workspace_other_edits = True
         name = (self.user or {}).get("username")
         vault = ((self.doc or {}).get("vault") or {}).get("root")
         if name:
@@ -516,6 +766,7 @@ class AuraApp:
             doc.setdefault("vault", {})["root"] = vault
         return doc
 
+    @requires_edit
     def file_new(self):
         if not self.confirm_discard():
             return
@@ -524,6 +775,7 @@ class AuraApp:
         self.refresh_all()
         self._set_dirty(False)
 
+    @requires_edit
     def file_seed(self):
         if not self.confirm_discard():
             return
@@ -533,16 +785,24 @@ class AuraApp:
         self._set_dirty(True)
 
     def file_open(self):
-        if not self.confirm_discard():
-            return
         from .vault import vault_root
+        from .cad.systems import classify_cad_file
+        from .cad.teamcenter import looks_like_teamcenter
 
         path = filedialog.askopenfilename(
-            title="Открыть документ AURA PLM",
-            filetypes=JSON_FILTER,
+            title="Открыть документ AURA PLM или сборку CAD",
+            filetypes=JSON_FILTER[:-1] + file_dialog_filter(),
             initialdir=str(self.path.parent) if self.path else str(vault_root(self.doc)),
         )
         if not path:
+            return
+        system, kind = classify_cad_file(path)
+        if system is not None or kind == "drawing" or looks_like_teamcenter(Path(path)):
+            from .cad_ui import _run_import
+
+            _run_import(self, path, system.id if system else None, self.root)
+            return
+        if not self.confirm_discard():
             return
         try:
             self.doc = load_document(path, **self._auth_kwargs())
@@ -550,9 +810,23 @@ class AuraApp:
             messagebox.showerror(__app_name__, f"Не удалось открыть файл:\n{exc}")
             return
         self.path = Path(path)
-        self.refresh_all()
-        self._set_dirty(False)
+        self._workspace_snapshot = {}
+        self._workspace_ids = {p["id"] for p in self.doc.get("projects") or []}
+        info = self.path.stat()
+        self.doc.setdefault("workspaceSources", {})[str(self.path.resolve())] = [info.st_mtime_ns, info.st_size]
+        retargeted = False
+        name = (self.user or {}).get("username")
+        if name:
+            from .auth import user_vault_root
+            from .vault import align_document_vault
 
+            retargeted = align_document_vault(self.doc, user_vault_root(name))
+        self.refresh_all()
+        self._set_dirty(retargeted)
+        if self.can_edit():
+            self._save_workspace()
+
+    @requires_edit
     def file_import(self):
         from .vault import vault_root
 
@@ -573,17 +847,22 @@ class AuraApp:
         self.mark_dirty()
         messagebox.showinfo(__app_name__, "Данные добавлены в текущий документ.")
 
+    @requires_edit
     def file_save(self) -> bool:
         if self.path is None:
             return self.file_save_as()
         return self._write(self.path)
 
+    @requires_edit
     def file_save_as(self) -> bool:
+        suggested = self.path or Path("aura-plm.json")
+        if suggested.suffix.lower() == ".sqlite3":
+            suggested = suggested.with_suffix(".json")
         path = filedialog.asksaveasfilename(
             title="Сохранить документ AURA PLM",
             defaultextension=".json",
             filetypes=JSON_FILTER,
-            initialfile=self.path.name if self.path else "aura-plm.json",
+            initialfile=suggested.name,
             initialdir=str(self.path.parent) if self.path else str(self.doc.get("vault", {}).get("root") or Path.cwd()),
         )
         if not path:
@@ -595,12 +874,21 @@ class AuraApp:
             return True
         return False
 
+    @requires_edit
     def _write(self, path: Path) -> bool:
         try:
             from .vault import init_vault, vault_root
 
             init_vault(vault_root(self.doc))
-            save_document(path, self.doc, **self._auth_kwargs())
+            from .auth import user_vault_root
+            from .workspace import workspace_path
+            snapshot = workspace_path(user_vault_root(self.user["username"]), self.user["username"])
+            if path != snapshot:
+                save_document(path, self.doc, **self._auth_kwargs())
+                info = path.stat()
+                self.doc.setdefault("workspaceSources", {})[str(path.resolve())] = [info.st_mtime_ns, info.st_size]
+            if not self._save_workspace():
+                return False
         except Exception as exc:
             messagebox.showerror(__app_name__, f"Не удалось сохранить файл:\n{exc}")
             return False
@@ -612,8 +900,10 @@ class AuraApp:
     def on_close(self):
         if not self.confirm_discard():
             return
+        self._cancel_autosave()
         self.root.destroy()
 
+    @requires_edit
     def change_password(self):
         if not self.user:
             return
@@ -639,7 +929,32 @@ class AuraApp:
                 messagebox.showerror(__app_name__, "Новые пароли не совпадают.", parent=win)
                 return
             try:
+                materialize_projects(self.doc)
+                if not self._save_workspace():
+                    return
+                from .auth import user_vault_root
+                from .workspace import save_workspace_snapshot, snapshot_signature, workspace_path
+                snapshot = workspace_path(user_vault_root(self.user["username"]), self.user["username"])
+                signature = snapshot_signature(snapshot)
+                collection = load_document(snapshot, **self._auth_kwargs())
+                from .auth import find_user, load_users, save_users
+                old_record = find_user(self.user["username"])
                 rec, key = _chg(self.user["username"], old_v.get(), new_v.get())
+                try:
+                    new_signature = save_workspace_snapshot(
+                        snapshot, rec["username"], key, collection, signature, previous_key=self._file_key
+                    )
+                    if snapshot in self._workspace_snapshot:
+                        self._workspace_snapshot[snapshot] = new_signature
+                except Exception:
+                    # Keep the old password valid if the collection could not be re-encrypted.
+                    accounts = load_users()
+                    for record in accounts.get("users") or []:
+                        if record.get("id") == old_record["id"]:
+                            for field in ("salt", "hash", "rounds"):
+                                record[field] = old_record[field]
+                    save_users(accounts)
+                    raise
             except Exception as exc:
                 messagebox.showerror(__app_name__, str(exc), parent=win)
                 return
@@ -656,6 +971,12 @@ class AuraApp:
             return
         from .login import mount_login
 
+        self._cancel_autosave()
+        self._stop_preview()
+        self._ui_ready = False
+        for binding in ("<Control-n>", "<Control-o>", "<Control-s>", "<Control-S>", "<Control-Shift-S>"):
+            self.root.unbind(binding)
+        self._lib_win = self._cad_win = self._cart_win = None
         self.user = None
         self._file_key = None
         self.doc = empty_document()
@@ -665,10 +986,9 @@ class AuraApp:
             w.destroy()
         mount_login(self.root, self._after_login)
 
-    def open_delete_requests(self):
-        from .auth import is_admin, list_delete_requests, set_delete_request
-        from .login import ask_password
-        from .vault import remove_node_storage
+    @requires_edit
+    def open_delete_requests(self, request_id=None):
+        from .auth import is_admin, list_delete_requests
 
         win = tk.Toplevel(self.root)
         win.title("Запросы на удаление")
@@ -688,80 +1008,143 @@ class AuraApp:
             table.column(c, width=wdt)
         table.pack(fill="both", expand=True, padx=8, pady=8)
 
+        username = self.user["username"]
+        admin = is_admin(self.user)
+
         def reload():
             table.delete(*table.get_children())
             for r in list_delete_requests(None):
+                if not admin and r.get("username", "").casefold() != username.casefold():
+                    continue
+                node_id = r.get("nodeId") or ""
+                title = r.get("title") or ""
                 table.insert("", "end", iid=r["id"], values=(
                     r.get("username") or "",
-                    r.get("title") or "",
+                    f"{title} [{node_id[-6:]}]" if node_id else title,
                     r.get("kind") or "",
                     r.get("created") or "",
                     r.get("status") or "",
                 ))
 
-        def approve():
-            if not is_admin(self.user):
-                messagebox.showinfo(__app_name__, "Одобряет только администратор PLM.")
-                return
-            sel = table.selection()
-            if not sel:
-                return
-            user = (self.user or {}).get("username") or ""
-            if not ask_password(self.root, user, "Одобрение удаления"):
-                return
-            req = set_delete_request(sel[0], "approved")
-            if not req:
-                return
-            prj = find_project(self.doc, req.get("projectId"))
-            kind = req.get("kind")
-            node = None
-            if kind == "project":
-                node = prj
-            elif kind == "assembly" and prj:
-                node = find_assembly(self.doc, prj["id"], req.get("assemblyId"))
-            elif kind == "part" and prj:
-                asm = find_assembly(self.doc, prj["id"], req.get("assemblyId"))
-                node = find_part_in_assembly(asm, req.get("partId")) if asm else None
-            if prj and node:
-                remove_node_storage(self.doc, prj, node, kind)
-                delete_node(self.doc, kind, req.get("projectId"), req.get("assemblyId"), req.get("partId"))
-                self.mark_dirty()
-                self.refresh_all()
-            reload()
-
-        def deny():
-            if not is_admin(self.user):
-                messagebox.showinfo(__app_name__, "Отклоняет только администратор PLM.")
-                return
-            sel = table.selection()
-            if not sel:
-                return
-            req = set_delete_request(sel[0], "denied")
-            if req and req.get("nodeId"):
-                prj = find_project(self.doc, req.get("projectId"))
-                node = None
-                if req.get("kind") == "project":
-                    node = prj
-                elif req.get("kind") == "assembly" and prj:
-                    node = find_assembly(self.doc, prj["id"], req.get("assemblyId"))
-                elif req.get("kind") == "part" and prj:
-                    asm = find_assembly(self.doc, prj["id"], req.get("assemblyId"))
-                    node = find_part_in_assembly(asm, req.get("partId")) if asm else None
-                if node:
-                    node["pendingDelete"] = False
-                    self.mark_dirty()
-                    self.rebuild_tree()
-            reload()
+        def resolve(approve):
+            selected = table.selection()
+            if selected:
+                self._resolve_delete_request(selected[0], approve, win)
+                reload()
 
         btns = ttk.Frame(win)
         btns.pack(fill="x", padx=8, pady=(0, 8))
-        ttk.Button(btns, text="Одобрить и удалить файлы", command=approve).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="Отклонить", command=deny).pack(side="left")
+        ttk.Button(btns, text="Одобрить и удалить файлы", command=lambda: resolve(True)).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Отклонить", command=lambda: resolve(False)).pack(side="left")
         reload()
+        if request_id and table.exists(request_id):
+            table.selection_set(request_id)
+            table.see(request_id)
 
+    @requires_edit
+    def _resolve_delete_request(self, request_id, approve, parent):
+        from .auth import admin_name, find_user, list_delete_requests, set_delete_request
+        from .login import ask_password
+
+        req = next((r for r in list_delete_requests() if r.get("id") == request_id), None)
+        if req is None:
+            messagebox.showinfo(__app_name__, "Этот запрос уже обработан.", parent=parent)
+            return
+        owner = req.get("username") or ""
+        username = self.user["username"]
+        if owner.casefold() != username.casefold():
+            messagebox.showinfo(__app_name__, f"Откройте рабочую область «{owner}» и подтвердите запрос там.", parent=parent)
+            return
+
+        doc = self.doc
+        kind, project_id, assembly_id, part_id = (req.get(k) for k in ("kind", "projectId", "assemblyId", "partId"))
+        project = find_project(doc, project_id)
+        node = None
+        if project:
+            if kind == "project":
+                node = project
+            elif kind in ("assembly", "part"):
+                assembly = find_assembly(doc, project_id, assembly_id)
+                node = assembly if kind == "assembly" else find_part_in_assembly(assembly, part_id)
+        if not node or node.get("id") != req.get("nodeId"):
+            messagebox.showinfo(__app_name__, "Узел не найден. Откройте документ, из которого отправили запрос.", parent=parent)
+            return
+
+        actor = username if (find_user(username) or {}).get("role") == "admin" else admin_name()
+        action = "Удаление из хранилища" if approve else "Отклонение удаления"
+        if not ask_password(parent, actor, action):
+            return
+        if (find_user(actor) or {}).get("role") != "admin" or self.doc is not doc or not self.require_edit():
+            return
+        if approve:
+            if not self._delete_from_vault(project, node, kind, project_id, assembly_id, part_id, parent):
+                return
+        else:
+            node["pendingDelete"] = False
+            self.mark_dirty()
+            self.rebuild_tree()
+        set_delete_request(request_id, "approved" if approve else "denied")
+
+    def _delete_from_vault(self, project, node, kind, project_id, assembly_id, part_id, parent):
+        from .vault import remove_node_storage
+
+        try:
+            remove_node_storage(self.doc, project, node, kind)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(__app_name__, f"Не удалось удалить файлы из хранилища.\n{exc}", parent=parent)
+            return False
+        if not delete_node(self.doc, kind, project_id, assembly_id, part_id):
+            return False
+        self.doc["selection"] = {"type": None, "projectId": None, "assemblyId": None, "partId": None}
+        self.mark_dirty()
+        self.refresh_all()
+        return True
+
+    @requires_edit
     def open_cad_hub(self):
         open_cad_hub(self)
 
+    def _enable_assembly_drop(self):
+        try:
+            from .dropfiles import enable_file_drop
+
+            enable_file_drop(self.root, self._on_assembly_drop)
+        except Exception:
+            return
+
+    @requires_edit
+    def _on_assembly_drop(self, paths: list[str]):
+        if not getattr(self, "_ui_ready", False) or getattr(self, "_drop_busy", False):
+            return
+        from .dropfiles import pick_drop_target
+
+        target = pick_drop_target(paths or [])
+        if target is None:
+            messagebox.showinfo(__app_name__, "Перетащите файл сборки или папку проекта.")
+            return
+        self._drop_busy = True
+        try:
+            if getattr(self, "status_ready", None):
+                suffix = Path(str(target)).suffix.lower()
+                opening = suffix in {".sldasm", ".sldprt"} or Path(str(target)).is_dir()
+                text = "Определяю CAD и читаю состав…" if opening else "Разбор сборки…"
+                self.status_ready.configure(text=text, fg=SW_ORANGE)
+                self.root.update_idletasks()
+            from .cad_ui import _run_import
+
+            # Read the dropped file, never a different model open in CAD.
+            _run_import(self, str(target), None, self.root, allow_live=False)
+        except Exception as exc:
+            messagebox.showerror(__app_name__, f"Не удалось принять сборку:\n{exc}")
+        finally:
+            self._drop_busy = False
+            try:
+                if getattr(self, "status_ready", None):
+                    self.status_ready.configure(text="Изменено" if self.dirty else "Готово", fg=SW_ORANGE if self.dirty else OK)
+            except tk.TclError:
+                pass
+
+    @requires_edit
     def cad_import_file(self):
         from .cad_ui import _run_import
 
@@ -772,6 +1155,7 @@ class AuraApp:
         if path:
             _run_import(self, path, None, self.root)
 
+    @requires_edit
     def cad_import_folder(self):
         from .cad_ui import _run_import
 
@@ -779,49 +1163,13 @@ class AuraApp:
         if path:
             _run_import(self, path, None, self.root)
 
+    @requires_edit
     def cad_grab_running(self):
-        from .cad_ui import _accept_project
+        from .cad_ui import choose_live_cad
 
-        systems = detect_cad_systems()
-        running = [s for s in systems if s.get("running") and s.get("id") != "step"]
-        if not running:
-            messagebox.showinfo(
-                __app_name__,
-                "Не найдена запущенная CAD.\nОткройте SolidWorks, КОМПАС-3D, Inventor или AutoCAD,\nсохраните документ и повторите.",
-            )
-            return
-        sid = running[0]["id"]
-        if sid == "teamcenter":
-            self.cad_import_teamcenter()
-            return
-        from .cad.live import GrabError, file_filter_for
-        from .cad_ui import import_teamcenter_into, _run_import
+        choose_live_cad(self)
 
-        try:
-            prj = import_from_running_cad(sid)
-        except GrabError as exc:
-            if exc.managed:
-                choice = messagebox.askyesnocancel(
-                    __app_name__,
-                    str(exc) + "\n\nДа — выгрузить PLMXML из Teamcenter\nНет — указать файл на диске",
-                )
-                if choice is None:
-                    return
-                if choice:
-                    import_teamcenter_into(self, self.root)
-                    return
-            path = filedialog.askopenfilename(
-                title="Укажите сохранённую сборку на диске",
-                filetypes=file_filter_for(sid),
-            )
-            if path:
-                _run_import(self, path, sid, self.root)
-            return
-        except Exception as exc:
-            messagebox.showerror(__app_name__, str(exc))
-            return
-        _accept_project(self, prj, sid, prj.get("cadSource") or "", self.root)
-
+    @requires_edit
     def cad_import_teamcenter(self):
         from .cad_ui import import_teamcenter_into
 
@@ -833,21 +1181,63 @@ class AuraApp:
             return find_project(self.doc, sel["projectId"])
         return None
 
+    @requires_edit
     def choose_vault(self):
-        from .auth import is_admin
-        from .vault import init_vault, set_vault_root, vault_root
+        from .auth import set_user_vault_path
+        from .vault import relocate_vault, translate_stored_path, vault_root
 
-        if not is_admin(self.user):
-            messagebox.showinfo(__app_name__, "Папку хранилища меняет только администратор PLM.")
-            return
         current = vault_root(self.doc)
-        path = filedialog.askdirectory(title="Папка хранилища AURA PLM", initialdir=str(current))
+        start = current if current.exists() else current.parent
+        if not start.exists():
+            start = Path.home()
+        path = filedialog.askdirectory(
+            title="Место сохранения файлов AURA",
+            initialdir=str(start),
+        )
         if not path:
             return
-        set_vault_root(self.doc, path)
-        init_vault(path)
-        self.mark_dirty()
-        messagebox.showinfo(__app_name__, f"Хранилище:\n{path}")
+        new = Path(path)
+        try:
+            same = new.resolve() == current.resolve()
+        except OSError:
+            same = False
+        if same:
+            messagebox.showinfo(__app_name__, f"Файлы уже сохраняются сюда:\n{current}")
+            return
+        if not messagebox.askyesno(
+            __app_name__,
+            "Переместить все файлы в новую папку?\n\n"
+            f"Откуда:\n{current}\n\n"
+            f"Куда:\n{new}",
+        ):
+            return
+        old_doc = self.path
+        try:
+            info = relocate_vault(self.doc, new)
+        except Exception as exc:
+            messagebox.showerror(__app_name__, str(exc))
+            return
+        root = Path(info["root"])
+        if old_doc:
+            mapped = Path(translate_stored_path(str(old_doc), current, root))
+            if mapped != old_doc and mapped.exists():
+                self.path = mapped
+        user = (self.user or {}).get("username") or ""
+        if user:
+            set_user_vault_path(user, root)
+            if self.user is not None:
+                self.user["vault"] = str(root)
+        saved = False
+        if self.path:
+            saved = self._write(self.path)
+        else:
+            self.mark_dirty()
+        self.update_status_file()
+        note = "Документ обновлён." if saved else "Сохраните документ, чтобы запомнить новые пути."
+        messagebox.showinfo(
+            __app_name__,
+            f"Место сохранения:\n{root}\n\nПеремещено файлов: {info['files']}.\n{note}",
+        )
 
     def open_vault_folder(self):
         from .vault import init_vault, vault_root
@@ -884,6 +1274,37 @@ class AuraApp:
             return
         open_node_cad(self, node)
 
+    def send_to_quest(self):
+        from .quest_ui import send_selected
+
+        send_selected(self)
+
+    def preview_cad_model(self):
+        from .quest_ui import send_selected
+
+        send_selected(self, preview_only=True)
+
+    def send_live_nx_to_quest(self):
+        from .quest_ui import send_live_nx
+
+        send_live_nx(self)
+
+    def send_live_sw_to_quest(self):
+        from .quest_ui import send_selected
+
+        send_selected(self, active_solidworks=True)
+
+    def send_file_to_quest(self):
+        from .quest_ui import send_selected
+
+        send_selected(self, choose_file=True)
+
+    def open_quest_follow(self):
+        from .quest_follow import open_quest_follow
+
+        open_quest_follow(self)
+
+    @requires_edit
     def open_cart(self):
         from .cart_ui import open_cart_window
 
@@ -901,6 +1322,7 @@ class AuraApp:
 
             _fill(self)
 
+    @requires_edit
     def add_selected_to_cart(self):
         from .cart import add_node_to_cart
 
@@ -917,6 +1339,94 @@ class AuraApp:
         self.mark_dirty()
         self.update_cart_badge()
         messagebox.showinfo(__app_name__, msg)
+
+    def _add_cad_export_menu(self, parent):
+        menu = parent.children.get("cad_export")
+        if menu is None:
+            menu = tk.Menu(parent, name="cad_export", tearoff=False)
+            for label, mode in (("Модели STEP…", "step"), ("Чертежи PDF…", "pdf"),
+                                ("Чертежи в формате CAD…", "drawing"), ("Модели и чертежи CAD…", "cad")):
+                menu.add_command(label=label, command=lambda mode=mode: self.export_selected_cad(mode))
+        parent.add_cascade(label="Экспорт выбранного узла", menu=menu)
+
+    def export_selected_cad(self, mode):
+        from .cad.exporting import export_files, plan_export
+        from .vault import slug
+
+        kind, node = self.current_node()
+        if not node:
+            messagebox.showinfo(__app_name__, "Выберите проект, сборку или деталь в дереве.", parent=self.root)
+            return
+        if is_deferred(node) and not self._materialize_project(node):
+            return
+
+        def finish(files):
+            if not files:
+                details = {
+                    "step": "Прикрепите файл STEP или модель SOLIDWORKS.",
+                    "pdf": "Прикрепите файл PDF или чертёж SOLIDWORKS (.slddrw).",
+                    "drawing": "Прикрепите исходный чертёж CAD к выбранному узлу или его компонентам.",
+                    "cad": "Прикрепите исходный файл CAD к выбранному узлу или его компонентам.",
+                }
+                messagebox.showinfo(__app_name__, details[mode], parent=self.root)
+                return
+            archive = len(files) > 1 or (mode == "cad" and kind != "part")
+            if archive:
+                extension = ".zip"
+                name = (node.get("designation") or node.get("code") or node.get("name") or "CAD")
+                filename = slug(name) + "-" + mode.upper() + extension
+            else:
+                filename = files[0].name
+                extension = "".join(Path(filename).suffixes[-2:]) if Path(filename).suffix[1:].isdigit() else Path(filename).suffix
+            path = filedialog.asksaveasfilename(
+                title="Экспорт CAD", parent=self.root, initialfile=filename, defaultextension=extension,
+                filetypes=[("Архив ZIP" if archive else "Файл " + extension.upper(), "*" + extension)],
+            )
+            if path:
+                destination = Path(path)
+                if not destination.name.casefold().endswith(extension.casefold()):
+                    messagebox.showerror(__app_name__, f"Укажите имя с расширением {extension}.", parent=self.root)
+                    return
+                self._run_cad_export(
+                    "Сохраняем файлы…", lambda: export_files(files, destination, archive=archive),
+                    lambda _: messagebox.showinfo(__app_name__, f"Сохранено {len(files)} файл(ов).\n{destination}", parent=self.root),
+                )
+
+        self._run_cad_export("Ищем файлы выбранного узла…", lambda: plan_export(node, mode), finish)
+
+    def _run_cad_export(self, title, action, complete):
+        win = tk.Toplevel(self.root)
+        win.title("Экспорт CAD")
+        win.transient(self.root)
+        win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", lambda: None)
+        ttk.Label(win, text=title, padding=(18, 12)).pack(fill="x")
+        progress = ttk.Progressbar(win, mode="indeterminate", length=280)
+        progress.pack(padx=18, pady=(0, 15))
+        progress.start(15)
+        win.grab_set()
+        result = Future()
+
+        def work():
+            try:
+                result.set_result(action())
+            except Exception as exc:
+                result.set_exception(exc)
+
+        def poll():
+            if not result.done():
+                win.after(100, poll)
+                return
+            win.destroy()
+            try:
+                value = result.result()
+            except Exception as exc:
+                messagebox.showerror(__app_name__, f"Экспорт не завершён.\n{exc}", parent=self.root)
+                return
+            complete(value)
+
+        threading.Thread(target=work, daemon=True).start()
+        win.after(100, poll)
 
     def export_hierarchy_excel(self):
         from .excel_export import default_hierarchy_xlsx_name, export_hierarchy_csv, export_hierarchy_xlsx
@@ -1039,6 +1549,8 @@ class AuraApp:
         self.rebuild_tree()
 
     def refresh_all(self):
+        if getattr(self, "tab_files", None):
+            self.tab_files.refresh()
         self.rebuild_tree()
         self.show_selection()
         self.update_header_cost()
@@ -1046,85 +1558,191 @@ class AuraApp:
         self.update_cart_badge()
 
     def rebuild_tree(self):
-        opened = set()
+        states = getattr(self, "_tree_open_states", {})
+        if not getattr(self, "_tree_was_filtered", False):
+            pending = list(self.tree.get_children())
+            while pending:
+                iid = pending.pop()
+                if iid in self._index:
+                    states[iid] = bool(self.tree.item(iid, "open"))
+                    pending.extend(self.tree.get_children(iid))
+        self._tree_open_states = states
 
-        def collect(iid=""):
-            for child in self.tree.get_children(iid):
-                if self.tree.item(child, "open"):
-                    opened.add(child)
-                collect(child)
-
-        collect()
-        selected = list(self.tree.selection())
+        previous = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
         self._index.clear()
+        self._pending_tree = {}
+        self._inserting_tree = {}
         query = self.search_query
-
+        self._tree_was_filtered = bool(query)
         for prj in self.doc.get("projects") or []:
-            if query and not project_matches(prj, query):
+            if query and not self._materialize_project(prj):
                 continue
+            matches = self._tree_filter(prj, query) if query else None
             pid = prj["id"]
-            self._index[pid] = ("project", pid, None, None)
-            self.tree.insert(
-                "",
-                "end",
-                iid=pid,
-                text=f"{KIND_ICONS['project']}  {tree_label('project', prj)}"
-                + ("  ⚠ на удаление" if prj.get("pendingDelete") else ""),
-                tags=("project",),
-                open=prj.get("expanded", True) or bool(query) or pid in opened,
-            )
-            asms = prj.get("assemblies") or []
-            if query:
-                asms = [a for a in asms if assembly_matches(a, query)]
-            for asm in asms:
-                self._insert_assembly(pid, pid, asm, query, opened)
+            if matches is not None and pid not in matches:
+                continue
+            # Large projects keep their full model while only expanded levels
+            # are rendered. Older and smaller projects keep their default state.
+            large = matches is None and not is_deferred(prj) and self._large_tree(prj)
+            self._insert_tree_node("", pid, "project", prj, matches, states, large)
 
-        want = None
         sel = self.doc.get("selection") or {}
-        if sel.get("partId"):
-            want = sel["partId"]
-        elif sel.get("assemblyId"):
-            want = sel["assemblyId"]
-        elif sel.get("projectId"):
-            want = sel["projectId"]
-        if selected and self.tree.exists(selected[0]):
-            want = selected[0]
-        if want and self.tree.exists(want):
+        want = sel.get("partId") or sel.get("assemblyId") or sel.get("projectId")
+        if previous and self.tree.exists(previous[0]):
+            want = previous[0]
+        if getattr(self, "_drop_hint", None):
+            if self.doc.get("projects"):
+                self._drop_hint.place_forget()
+            else:
+                self._drop_hint.place(relx=0.5, rely=0.42, anchor="center")
+                self._drop_hint.lift()
+        if want and self._reveal_tree_item(want):
             self.tree.selection_set(want)
             self.tree.see(want)
 
-    def _insert_assembly(self, parent_iid, project_id, asm, query, opened):
-        aid = asm["id"]
-        self._index[aid] = ("assembly", project_id, aid, None)
-        open_it = asm.get("expanded", True) or bool(query) or aid in opened
+    @staticmethod
+    def _large_tree(project):
+        # Check only up to the threshold, even for much larger assemblies.
+        remaining = 1500
+        pending = [project]
+        while pending:
+            node = pending.pop()
+            assemblies = node.get("assemblies") or []
+            remaining -= len(assemblies) + len(node.get("parts") or [])
+            if remaining < 0:
+                return True
+            pending.extend(assemblies)
+        return False
+
+    @staticmethod
+    def _tree_filter(project, query):
+        matches = set()
+        pending = [(project, None)]
+        parents = {}
+        for node, parent in pending:
+            key = node["id"]
+            parents[key] = parent
+            pending.extend((child, key) for child in node.get("assemblies") or [])
+            pending.extend((child, key) for child in node.get("parts") or [])
+            if node_matches(node, query):
+                while key is not None and key not in matches:
+                    matches.add(key)
+                    key = parents[key]
+        return matches
+
+    def _insert_tree_node(self, parent, project_id, kind, node, matches, states, large):
+        iid = node["id"]
+        asm_id = iid if kind == "assembly" else parent if kind == "part" else None
+        self._index[iid] = (kind, project_id, asm_id, iid if kind == "part" else None)
+        default_open = node.get("expanded", True) and (not large or kind == "project")
+        deferred = is_deferred(node)
+        opened = not deferred and kind != "part" and (matches is not None or states.get(iid, default_open))
         self.tree.insert(
-            parent_iid,
-            "end",
-            iid=aid,
-            text=f"{KIND_ICONS['assembly']}  {tree_label('assembly', asm)}"
-            + ("  ⚠ на удаление" if asm.get("pendingDelete") else ""),
-            tags=("assembly",),
-            open=open_it,
+            parent, "end", iid=iid,
+            text=f"{KIND_ICONS[kind]}  {tree_label(kind, node)}"
+            + ("  ⚠ на удаление" if node.get("pendingDelete") else ""),
+            tags=(kind,), open=opened,
         )
-        nested = asm.get("assemblies") or []
-        parts = asm.get("parts") or []
-        if query:
-            nested = [a for a in nested if assembly_matches(a, query)]
-            parts = [p for p in parts if node_matches(p, query)]
-        for nested_asm in nested:
-            self._insert_assembly(aid, project_id, nested_asm, query, opened)
-        for part in parts:
-            pid = part["id"]
-            self._index[pid] = ("part", project_id, aid, pid)
-            self.tree.insert(
-                aid,
-                "end",
-                iid=pid,
-                text=f"{KIND_ICONS['part']}  {tree_label('part', part)}"
-                + ("  ⚠ на удаление" if part.get("pendingDelete") else ""),
-                tags=("part",),
-            )
+        if deferred or node.get("assemblies") or node.get("parts"):
+            self._pending_tree[iid] = (project_id, node, matches, states, large)
+            if opened:
+                self._load_tree_children(iid)
+            else:
+                self.tree.insert(iid, "end", iid="__aura_pending__" + iid)
+
+    def _materialize_project(self, node):
+        if not is_deferred(node):
+            return True
+        from .vault_loading import recover_vault_projects
+
+        cursor = self.root.cget("cursor")
+        self.root.configure(cursor="watch")
+        self.root.update_idletasks()
+        warnings = []
+        try:
+            node.materialize()
+            root = (self.doc.get("vault") or {}).get("root")
+            if root and recover_vault_projects(self.doc, Path(root), self.user["username"], warnings,
+                                               only_project=node["id"]):
+                self.mark_dirty()
+        except Exception as exc:
+            messagebox.showerror(__app_name__, f"Не удалось загрузить проект:\n{exc}", parent=self.root)
+            return False
+        finally:
+            self.root.configure(cursor=cursor)
+        if warnings:
+            messagebox.showwarning(__app_name__, "Не удалось прочитать некоторые файлы:\n" + "\n".join(warnings[:10]))
+        return True
+
+    def _load_tree_children(self, parent, complete=False):
+        branch = self._pending_tree.get(parent)
+        if branch is not None:
+            project_id, node, matches, states, large = branch
+            if is_deferred(node):
+                if not self._materialize_project(node):
+                    return False
+                large = self._large_tree(node)
+            self._pending_tree.pop(parent)
+            placeholder = "__aura_pending__" + parent
+            if self.tree.exists(placeholder):
+                self.tree.delete(placeholder)
+            children = [("assembly", child) for child in node.get("assemblies") or []]
+            children.extend(("part", child) for child in node.get("parts") or [])
+            if "cadMetadata" in node:
+                children.sort(key=lambda entry: entry[1].get("navOrder", 0))
+            filtered = (entry for entry in children if matches is None or entry[1]["id"] in matches)
+            self._inserting_tree[parent] = (project_id, filtered, matches, states, large)
+            # Keep normal-sized branches immediate. Large expanded branches
+            # yield to Tk between chunks.
+            complete = complete or len(children) <= 400
+        batch = self._inserting_tree.get(parent)
+        if batch is not None:
+            self._insert_tree_batch(parent, batch, complete)
+        return True
+
+    def _insert_tree_batch(self, parent, batch, complete=False):
+        if self._inserting_tree.get(parent) is not batch:
+            return
+        from itertools import islice
+
+        project_id, rows, matches, states, large = batch
+        count = 0
+        for kind, child in rows if complete else islice(rows, 400):
+            self._insert_tree_node(parent, project_id, kind, child, matches, states, large)
+            count += 1
+        if complete or count < 400:
+            self._inserting_tree.pop(parent, None)
+        else:
+            self.root.after(1, self._insert_tree_batch, parent, batch)
+
+    def on_tree_open(self, _event=None):
+        self._load_tree_children(self.tree.focus())
+
+    def _reveal_tree_item(self, iid):
+        if self.tree.exists(iid):
+            return True
+        pending = [(node, None) for node in self.doc.get("projects") or []]
+        parents = {}
+        while pending:
+            node, parent = pending.pop()
+            key = node["id"]
+            parents[key] = parent
+            if key == iid:
+                ancestors = []
+                while parent is not None:
+                    ancestors.append(parent)
+                    parent = parents[parent]
+                for ancestor in reversed(ancestors):
+                    if not self.tree.exists(ancestor):
+                        return False
+                    self._load_tree_children(ancestor, complete=True)
+                    self.tree.item(ancestor, open=True)
+                return self.tree.exists(iid)
+            if not is_deferred(node):
+                pending.extend((child, key) for child in node.get("assemblies") or [])
+                pending.extend((child, key) for child in node.get("parts") or [])
+        return False
 
     def current_ref(self):
         sel = self.tree.selection()
@@ -1154,6 +1772,10 @@ class AuraApp:
             self.doc["selection"] = {"type": None, "projectId": None, "assemblyId": None, "partId": None}
         else:
             kind, prj_id, asm_id, part_id = ref
+            if kind == "project" and is_deferred(find_project(self.doc, prj_id)):
+                if not self._load_tree_children(prj_id):
+                    return
+                self.tree.item(prj_id, open=True)
             self.doc["selection"] = {
                 "type": kind,
                 "projectId": prj_id,
@@ -1170,23 +1792,27 @@ class AuraApp:
         self.ctx.delete(0, "end")
         self.ctx.add_command(label="Новый проект", command=self.add_project)
         self.ctx.add_command(label="Добавить сборку", command=self.add_assembly)
-        self.ctx.add_command(label="Создать деталь в CAD…", command=self.create_part_in_cad)
         self.ctx.add_command(label="Добавить деталь", command=self.add_part)
         self.ctx.add_separator()
         self.ctx.add_command(label="В корзину покупнины", command=self.add_selected_to_cart)
+        self._add_cad_export_menu(self.ctx)
         self.ctx.add_separator()
         self.ctx.add_command(label="Дублировать", command=self.duplicate_selected)
         self.ctx.add_command(label="Удалить", command=self.delete_selected)
         self.ctx.tk_popup(event.x_root, event.y_root)
 
     def expand_all(self, opened: bool):
-        def walk(iid=""):
-            for child in self.tree.get_children(iid):
-                self.tree.item(child, open=opened)
-                walk(child)
+        pending = list(self.tree.get_children())
+        while pending:
+            iid = pending.pop()
+            if iid not in self._index:
+                continue
+            if opened:
+                self._load_tree_children(iid, complete=True)
+            self.tree.item(iid, open=opened)
+            pending.extend(self.tree.get_children(iid))
 
-        walk()
-
+    @requires_edit
     def add_project(self):
         prj = new_project("Новый проект")
         self.doc.setdefault("projects", []).append(prj)
@@ -1199,6 +1825,7 @@ class AuraApp:
             self.tree.selection_set(prj["id"])
             self.on_tree_select()
 
+    @requires_edit
     def add_assembly(self):
         ref = self.current_ref()
         if not ref:
@@ -1217,6 +1844,7 @@ class AuraApp:
         if parent is None:
             return
         asm = new_assembly("Новая сборка")
+        asm["storageParentId"] = parent["id"]
         parent.setdefault(bucket, []).append(asm)
         parent["expanded"] = True
         prj = find_project(self.doc, prj_id)
@@ -1226,100 +1854,176 @@ class AuraApp:
             ensure_node_storage(self.doc, prj, asm, "assembly")
         self.mark_dirty()
         self.rebuild_tree()
-        if self.tree.exists(asm["id"]):
+        if self._reveal_tree_item(asm["id"]):
             self.tree.selection_set(asm["id"])
             self.on_tree_select()
 
+    @requires_edit
     def add_part(self):
-        self.create_part_in_cad()
+        ref = self.current_ref()
+        if not ref or ref[0] == "project":
+            messagebox.showinfo(__app_name__, "Сначала выберите сборку.")
+            return
+        _kind, prj_id, asm_id, _part_id = ref
+        asm = find_assembly(self.doc, prj_id, asm_id)
+        prj = find_project(self.doc, prj_id)
+        if not asm or not prj:
+            return
+        part = new_part("Новая деталь")
+        part["storageParentId"] = asm["id"]
+        asm.setdefault("parts", []).append(part)
+        asm["expanded"] = True
+        from .vault import ensure_node_storage
 
+        ensure_node_storage(self.doc, prj, part, "part")
+        self.mark_dirty()
+        self.rebuild_tree()
+        if self._reveal_tree_item(part["id"]):
+            self.tree.selection_set(part["id"])
+            self.on_tree_select()
+
+    @requires_edit
     def create_part_in_cad(self):
+        from .cad.creating import NATIVE_CREATORS, PART_FIELDS, create_cad_part, part_fields, write_cad_properties
         from .cad.detect import authoring_cad_systems
         from .cad.systems import get_system
-        from .vault import ensure_node_storage, launch_cad
+        from .vault import ensure_node_storage, node_dir
 
         ref = self.current_ref()
         if not ref or ref[0] == "project":
-            messagebox.showinfo(__app_name__, "Выберите сборку или деталь — новая деталь попадёт в эту сборку.")
+            messagebox.showinfo(__app_name__, "Выберите сборку для новой детали.")
             return
-        kind, prj_id, asm_id, _part_id = ref
-        asm = find_assembly(self.doc, prj_id, asm_id)
-        prj = find_project(self.doc, prj_id)
+        _, prj_id, asm_id, _ = ref
+        doc = self.doc
+        asm = find_assembly(doc, prj_id, asm_id)
+        prj = find_project(doc, prj_id)
         if not asm or not prj:
             return
         cads = authoring_cad_systems()
         win = tk.Toplevel(self.root)
         win.title("Создать деталь в CAD")
         win.configure(bg=WORK)
-        win.geometry("480x520")
         win.transient(self.root)
         win.grab_set()
-        panel_header(win, "Новая деталь", PM_HDR, "выбор CAD на этом компьютере")
-        frm = ttk.Frame(win, style="PM.TFrame")
-        frm.pack(fill="both", expand=True, padx=14, pady=12)
-        name_v = tk.StringVar(value="Новая деталь")
-        des_v = tk.StringVar()
-        ttk.Label(frm, text="Наименование", style="Dim.TLabel").pack(anchor="w")
-        ttk.Entry(frm, textvariable=name_v).pack(fill="x", pady=(0, 8))
-        ttk.Label(frm, text="Обозначение", style="Dim.TLabel").pack(anchor="w")
-        ttk.Entry(frm, textvariable=des_v).pack(fill="x", pady=(0, 10))
-        ttk.Label(frm, text="Создать модель в программе:", style="Dim.TLabel").pack(anchor="w")
-        cad_id = tk.StringVar(value=cads[0]["id"] if cads else "none")
-        box = ttk.Frame(frm, style="PM.TFrame")
-        box.pack(fill="both", expand=True, pady=(4, 8))
-        if not cads:
-            ttk.Label(box, text="На компьютере не найдена CAD (SolidWorks, NX, КОМПАС и др.).\nДеталь будет только в AURA.", style="Dim.TLabel", wraplength=420).pack(anchor="w")
-            cad_id.set("none")
-        else:
-            for s in cads:
-                extra = "  · запущена" if s.get("running") else "  · установлена"
-                ttk.Radiobutton(box, text=f"{s['name']}{extra}", variable=cad_id, value=s["id"]).pack(anchor="w", pady=2)
-        ttk.Radiobutton(box, text="Только в AURA, без запуска CAD", variable=cad_id, value="none").pack(anchor="w", pady=(8, 2))
+        panel_header(win, "Новая деталь", PM_HDR, "создание документа в хранилище")
+        frm = ttk.Frame(win, style="PM.TFrame", padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+        part = new_part()
+        entries = {key: tk.StringVar(value=value) for key, value in part_fields(part).items()}
+        for row, (key, label) in enumerate(PART_FIELDS.items()):
+            ttk.Label(frm, text=label, style="Dim.TLabel").grid(row=row, column=0, sticky="w", padx=(0, 10), pady=2)
+            field = ttk.Entry(frm, textvariable=entries[key], width=38)
+            field.grid(row=row, column=1, sticky="ew", pady=2)
+            if row == 0:
+                field.focus_set()
+                field.selection_range(0, "end")
+        row = len(entries)
+        systems = {entry["name"]: entry["id"] for entry in cads}
+        systems["Только в AURA"] = "none"
+        preferred = asm.get("cadSystem") or prj.get("cadSystem")
+        cad_name = tk.StringVar(value=next((name for name, sid in systems.items() if sid == preferred), next(iter(systems))))
+        ttk.Label(frm, text="CAD-система", style="Dim.TLabel").grid(row=row, column=0, sticky="w", pady=(8, 2))
+        cad_choice = ttk.Combobox(frm, textvariable=cad_name, values=list(systems), state="readonly")
+        cad_choice.grid(row=row, column=1, sticky="ew", pady=(8, 2))
+        status = tk.StringVar()
+        ttk.Label(frm, textvariable=status, style="Dim.TLabel", wraplength=400).grid(
+            row=row + 1, columnspan=2, sticky="w", pady=(4, 10)
+        )
+        pending = False
 
-        def go():
-            part = new_part(name_v.get().strip() or "Новая деталь")
-            part["designation"] = des_v.get().strip()
-            sid = cad_id.get()
-            if sid and sid != "none":
-                part["cadSystem"] = sid
+        def update_status(_event=None):
+            sid = systems[cad_name.get()]
+            if sid == "none":
+                status.set("Деталь будет создана в дереве проекта.")
+            elif sid not in NATIVE_CREATORS:
+                status.set("Выберите пустой файл-шаблон. AURA откроет его копию и запишет реквизиты рядом с моделью.")
+            else:
+                status.set("CAD сохранит новый документ и откроет его для редактирования.")
+
+        def finish(target=None, warning=""):
+            if target is not None:
+                system = get_system(part["cadSystem"])
+                part["filePath"] = str(target)
+                part["cadFiles"][system.slot].update(filePath=str(target), folderPath=str(target.parent))
+            folder = ensure_node_storage(doc, prj, part, "part")
+            if target is not None:
+                write_cad_properties(folder / "docs", part)
             asm.setdefault("parts", []).append(part)
             asm["expanded"] = True
-            folder = ensure_node_storage(self.doc, prj, part, "part")
-            native = folder / "native"
-            native.mkdir(parents=True, exist_ok=True)
-            sys = get_system(sid) if sid != "none" else None
-            ext = (sys.part_ext[0] if sys and sys.part_ext else "")
-            stem = part["designation"] or part["name"]
-            hint = native / "СОХРАНИТЕ_МОДЕЛЬ_СЮДА.txt"
-            hint.write_text(
-                f"Деталь AURA: {part['name']}\n"
-                f"Обозначение: {part.get('designation') or '—'}\n"
-                f"CAD: {sys.name if sys else 'не выбран'}\n\n"
-                f"Сохраните файл в эту папку"
-                + (f" как «{stem}{ext}».\n" if ext else ".\n"),
-                encoding="utf-8",
-            )
             self.mark_dirty()
+            win.destroy()
             self.rebuild_tree()
-            if self.tree.exists(part["id"]):
+            if self._reveal_tree_item(part["id"]):
                 self.tree.selection_set(part["id"])
                 self.on_tree_select()
-            win.destroy()
-            if sid != "none":
+            if warning:
+                messagebox.showwarning(__app_name__, warning)
+
+        def go():
+            nonlocal pending
+            if pending:
+                return
+            part.update({key: entry.get().strip() for key, entry in entries.items()})
+            part["name"] = part["name"] or "Новая деталь"
+            part["storageParentId"] = asm["id"]
+            sid = systems[cad_name.get()]
+            if sid == "none":
+                part.pop("cadSystem", None)
                 try:
-                    launch_cad(sid, native)
-                except Exception as exc:
-                    messagebox.showerror(__app_name__, str(exc))
-                    return
-                messagebox.showinfo(
-                    __app_name__,
-                    f"Деталь «{part['name']}» создана в сборке «{asm.get('name')}».\n"
-                    f"Открыт {sys.name if sys else 'CAD'}.\n"
-                    f"Сохраните модель в:\n{native}",
+                    finish()
+                except OSError as exc:
+                    messagebox.showerror(__app_name__, str(exc), parent=win)
+                return
+            template = None
+            if sid not in NATIVE_CREATORS:
+                ext = get_system(sid).part_ext[0]
+                path = filedialog.askopenfilename(
+                    parent=win, title="Выберите пустой шаблон CAD", filetypes=[(cad_name.get(), f"*{ext}")]
                 )
+                if not path:
+                    return
+                template = Path(path)
+            part["cadSystem"] = sid
+            native = node_dir(doc, prj, part, "part").resolve() / "native"
+            result = Future()
+            pending = True
+            create_btn.state(["disabled"])
+            cad_choice.state(["disabled"])
+            status.set("Создаём документ CAD… Если CAD откроет диалог, проверьте её окно.")
+            payload = part.copy()
 
-        ttk.Button(frm, text="Создать и открыть CAD", command=go, style="Accent.TButton").pack(anchor="e", pady=(4, 0))
+            def work():
+                try:
+                    native.mkdir(parents=True, exist_ok=True)
+                    result.set_result(create_cad_part(sid, native, payload, template))
+                except Exception as exc:
+                    result.set_exception(exc)
 
+            def check():
+                nonlocal pending
+                if not result.done():
+                    win.after(100, check)
+                    return
+                pending = False
+                try:
+                    finish(*result.result())
+                except Exception as exc:
+                    create_btn.state(["!disabled"])
+                    cad_choice.state(["!disabled"])
+                    update_status()
+                    messagebox.showerror(__app_name__, str(exc), parent=win)
+
+            threading.Thread(target=work, daemon=True).start()
+            win.after(100, check)
+
+        cad_choice.bind("<<ComboboxSelected>>", update_status)
+        update_status()
+        win.protocol("WM_DELETE_WINDOW", lambda: None if pending else win.destroy())
+        create_btn = ttk.Button(frm, text="Создать", command=go, style="Accent.TButton")
+        create_btn.grid(row=row + 2, columnspan=2, sticky="e")
+
+    @requires_edit
     def delete_selected(self):
         ref = self.current_ref()
         if not ref:
@@ -1331,15 +2035,16 @@ class AuraApp:
         title = node.get("name") or kind
         from .auth import add_delete_request, is_admin
         from .login import ask_password
-        from .vault import node_dir, remove_node_storage
+        from .vault import node_dir
 
         prj = find_project(self.doc, prj_id)
+        if not prj:
+            return
         vault_folder = ""
-        if prj:
-            try:
-                vault_folder = str(node_dir(self.doc, prj, node, kind))
-            except Exception:
-                vault_folder = node.get("vaultPath") or ""
+        try:
+            vault_folder = str(node_dir(self.doc, prj, node, kind))
+        except Exception:
+            vault_folder = node.get("vaultPath") or ""
 
         if is_admin(self.user):
             if not messagebox.askyesno(__app_name__, f"Удалить «{title}» и файлы из хранилища?"):
@@ -1347,12 +2052,7 @@ class AuraApp:
             user = (self.user or {}).get("username") or ""
             if not ask_password(self.root, user, "Удаление из хранилища"):
                 return
-            if prj:
-                remove_node_storage(self.doc, prj, node, kind)
-            if delete_node(self.doc, kind, prj_id, asm_id, part_id):
-                self.doc["selection"] = {"type": None, "projectId": None, "assemblyId": None, "partId": None}
-                self.mark_dirty()
-                self.refresh_all()
+            self._delete_from_vault(prj, node, kind, prj_id, asm_id, part_id, self.root)
             return
 
         if not messagebox.askyesno(
@@ -1361,8 +2061,7 @@ class AuraApp:
             "Отправить запрос на удаление?",
         ):
             return
-        node["pendingDelete"] = True
-        add_delete_request(
+        request = add_delete_request(
             (self.user or {}).get("username") or "",
             {
                 "title": title,
@@ -1374,10 +2073,13 @@ class AuraApp:
                 "vaultPath": vault_folder,
             },
         )
-        self.mark_dirty()
-        self.rebuild_tree()
-        messagebox.showinfo(__app_name__, "Запрос отправлен администратору. Файлы хранилища не тронуты.")
+        if not node.get("pendingDelete"):
+            node["pendingDelete"] = True
+            self.mark_dirty()
+            self.rebuild_tree()
+        self.open_delete_requests(request["id"])
 
+    @requires_edit
     def duplicate_selected(self):
         ref = self.current_ref()
         if not ref:
@@ -1415,7 +2117,7 @@ class AuraApp:
             new_id = clone["id"]
         self.mark_dirty()
         self.rebuild_tree()
-        if self.tree.exists(new_id):
+        if self._reveal_tree_item(new_id):
             self.tree.selection_set(new_id)
             self.on_tree_select()
 
@@ -1424,7 +2126,7 @@ class AuraApp:
         prj = find_project(self.doc, sel.get("projectId")) if sel.get("projectId") else None
         if not prj and len(self.doc.get("projects") or []) == 1:
             prj = self.doc["projects"][0]
-        if not prj:
+        if not prj or is_deferred(prj):
             self.header_cost.configure(text="—")
             return
         total = project_total_cost(prj)
@@ -1463,8 +2165,20 @@ class AuraApp:
                 self._form_part(node)
             self._fill_checklist(node)
             self._fill_bom(kind, node)
+            if not self.can_edit():
+                self._disable_editors(self.tab_data.body)
         finally:
             self._building = False
+
+    def _disable_editors(self, parent):
+        for widget in parent.winfo_children():
+            if isinstance(widget, (ttk.Entry, ttk.Combobox, tk.Entry, tk.Text)):
+                widget.configure(state="disabled")
+            elif isinstance(widget, (ttk.Button, tk.Button)):
+                text = str(widget.cget("text")).lower()
+                if not any(word in text for word in ("открыть", "просмотр", "3d", "папка")):
+                    widget.configure(state="disabled")
+            self._disable_editors(widget)
 
     def _breadcrumb(self) -> str:
         sel = self.doc.get("selection") or {}
@@ -1538,6 +2252,8 @@ class AuraApp:
         btns.pack(fill="x", pady=(8, 0))
 
         def pick_photo():
+            if not self.require_edit():
+                return
             path = filedialog.askopenfilename(
                 title="Фото / GIF",
                 filetypes=[("Изображения", "*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp"), ("Все файлы", "*.*")],
@@ -1555,6 +2271,8 @@ class AuraApp:
             self.show_selection()
 
         def clear_photo():
+            if not self.require_edit():
+                return
             node["photo"] = ""
             self.mark_dirty()
             self.show_selection()
@@ -1562,6 +2280,12 @@ class AuraApp:
         def open_3d():
             self._open_node_3d(node)
 
+        if kind in {"assembly", "part"}:
+            from .cad_ui import capture_node_cover
+
+            ttk.Button(btns, text="Сделать скрин", command=lambda: capture_node_cover(self, node, kind)).pack(
+                fill="x", pady=(0, 4),
+            )
         tk.Button(
             btns, text="📷  Фото / GIF", command=pick_photo,
             bg=SW_BLUE, fg="#fff", relief="flat", font=("Segoe UI", 9, "bold"),
@@ -1679,10 +2403,14 @@ class AuraApp:
 
     def _bind_str(self, var: tk.StringVar, node: dict, key: str, refresh_tree=False):
         def on_write(*_):
-            if self._building:
+            if self._building or not self.can_edit():
                 return
-            node[key] = var.get()
-            self.mark_dirty()
+            before, value = node.get(key) or "", var.get()
+            if before == value:
+                return
+            node[key] = value
+            ref = self._index.get(node.get("id")) if key in {"name", "code", "designation"} else None
+            self.mark_dirty(name_edit=((*ref, key), before, value) if ref else None)
             if refresh_tree:
                 iid = node.get("id")
                 if iid and self.tree.exists(iid):
@@ -1695,9 +2423,20 @@ class AuraApp:
 
         var.trace_add("write", on_write)
 
+    def _fmt_num(self, value) -> str:
+        try:
+            n = float(value or 0)
+        except (TypeError, ValueError):
+            return ""
+        if n == 0:
+            return ""
+        if abs(n) >= 100:
+            return f"{n:.4g}"
+        return f"{n:.6g}"
+
     def _bind_num(self, var: tk.StringVar, node: dict, key: str, as_int=False, min_value=0):
         def on_write(*_):
-            if self._building:
+            if self._building or not self.can_edit():
                 return
             raw = var.get().replace(",", ".").strip()
             try:
@@ -1718,6 +2457,8 @@ class AuraApp:
         ttk.Label(box, text=label, style="CardDim.TLabel").pack(anchor="w")
         entry = ttk.Entry(box, textvariable=var)
         entry.pack(fill="x", pady=(2, 0))
+        entry.bind("<Return>", lambda _e: "break")
+        entry.bind("<KP_Enter>", lambda _e: "break")
         return entry
 
     def _combo(self, parent, label, var, values):
@@ -1799,6 +2540,18 @@ class AuraApp:
         left, right = self._grid_pair(fields)
         self._combo(left, "Тип изделия", ptype, product_types(self.doc))
         self._field(right, "Кол-во в родительской сборке", qty)
+        mass = tk.StringVar(value=self._fmt_num(asm.get("mass")))
+        volume = tk.StringVar(value=self._fmt_num(asm.get("volume")))
+        density = tk.StringVar(value=self._fmt_num(asm.get("density")))
+        self._bind_num(mass, asm, "mass", min_value=0)
+        self._bind_num(volume, asm, "volume", min_value=0)
+        self._bind_num(density, asm, "density", min_value=0)
+        left, right = self._grid_pair(fields)
+        self._field(left, "Масса, кг", mass)
+        self._field(right, "Объём", volume)
+        left, right = self._grid_pair(fields)
+        self._field(left, "Плотность", density)
+        self._cad_mass_button(left, asm)
         ttk.Button(fields, text="Создать деталь в CAD…", command=self.create_part_in_cad).pack(anchor="w", pady=(12, 4))
         ttk.Button(fields, text="В корзину покупнины", command=self.add_selected_to_cart).pack(anchor="w", pady=(4, 0))
 
@@ -1860,18 +2613,29 @@ class AuraApp:
         if part.get("material") and part["material"] not in mats:
             mats = mats + [part["material"]]
         self._combo(right, "Материал", material, mats)
+        mass = tk.StringVar(value=self._fmt_num(part.get("mass")))
+        volume = tk.StringVar(value=self._fmt_num(part.get("volume")))
+        density = tk.StringVar(value=self._fmt_num(part.get("density")))
+        self._bind_num(mass, part, "mass", min_value=0)
+        self._bind_num(volume, part, "volume", min_value=0)
+        self._bind_num(density, part, "density", min_value=0)
         left, right = self._grid_pair(fields)
-        self._field(left, "Покрытие", coating)
-        self._field(right, "Ревизия", revision)
+        self._field(left, "Масса, кг", mass)
+        self._field(right, "Объём", volume)
         left, right = self._grid_pair(fields)
-        self._field(left, "Разработал", drawn)
-        self._field(right, "Проверил", checked)
+        self._field(left, "Плотность", density)
+        self._cad_mass_button(left, part)
+        self._field(right, "Покрытие", coating)
         left, right = self._grid_pair(fields)
-        self._field(left, "Дата", date)
-        self._field(right, "Кол-во в сборке", qty)
+        self._field(left, "Ревизия", revision)
+        self._field(right, "Разработал", drawn)
         left, right = self._grid_pair(fields)
-        self._field(left, "Стоимость детали, ₽ (за 1 шт.)", cost)
-        self._money_line(right, "Работы по детали, ₽", workers_pay_sum(part))
+        self._field(left, "Проверил", checked)
+        self._field(right, "Дата", date)
+        left, right = self._grid_pair(fields)
+        self._field(left, "Кол-во в сборке", qty)
+        self._field(right, "Стоимость детали, ₽ (за 1 шт.)", cost)
+        self._money_line(fields, "Работы по детали, ₽", workers_pay_sum(part))
         self._field(fields, "Примечания", notes)
         ttk.Button(fields, text="Создать ещё деталь в CAD…", command=self.create_part_in_cad).pack(anchor="w", pady=(12, 4))
         ttk.Button(fields, text="В корзину покупнины", command=self.add_selected_to_cart).pack(anchor="w", pady=(4, 0))
@@ -1880,6 +2644,12 @@ class AuraApp:
         own = checklist_stats(part.get("checklist") or [])
         stats_card = self._card(self.tab_data.body, "Статус проверки детали")
         ttk.Label(stats_card, text=self._stats_text("Чек-лист", own), style="Card.TLabel").pack(anchor="w")
+
+    def _cad_mass_button(self, parent, node: dict):
+        if (node.get("cadMetadata") or {}).get("massDeferred"):
+            ttk.Button(parent, text="Рассчитать свойства", command=lambda: calculate_node_mass(self, node)).pack(
+                anchor="w", pady=(4, 0),
+            )
 
     def _workers_card(self, node: dict):
         card = self._card(self.tab_data.body, "Работники")
@@ -1906,6 +2676,8 @@ class AuraApp:
             ))
 
         def add():
+            if not self.require_edit():
+                return
             w = new_worker()
             node["workers"].append(w)
             self.mark_dirty()
@@ -1922,6 +2694,8 @@ class AuraApp:
             self._edit_worker(worker)
 
         def remove():
+            if not self.require_edit():
+                return
             sel = table.selection()
             if not sel:
                 return
@@ -1939,6 +2713,7 @@ class AuraApp:
         ttk.Button(btns, text="Удалить", command=remove).pack(side="left", padx=4)
         table.bind("<Double-1>", lambda _e: edit())
 
+    @requires_edit
     def _edit_worker(self, worker: dict):
         win = tk.Toplevel(self.root)
         win.title("Работник")
@@ -1957,6 +2732,8 @@ class AuraApp:
             ttk.Entry(frm, textvariable=var).pack(fill="x", pady=(0, 8))
 
         def ok():
+            if not self.require_edit():
+                return
             worker["name"] = vars_map["name"].get()
             worker["role"] = vars_map["role"].get()
             worker["nick"] = vars_map["nick"].get()
@@ -1986,9 +2763,10 @@ class AuraApp:
         if not node:
             self.check_summary.configure(text="")
             return
-        stats = checklist_stats(node.get("checklist") or [])
+        categories = node_checklist(node)
+        stats = checklist_stats(categories)
         self.check_summary.configure(text=self._stats_text("Чек-лист", stats))
-        for cat in node.get("checklist") or []:
+        for cat in categories:
             cid = cat["id"]
             items = cat.get("items") or []
             done = sum(1 for it in items if it.get("status") not in (None, "pending"))
@@ -2049,6 +2827,7 @@ class AuraApp:
         elif col == "#1":
             self._cycle_status(row)
 
+    @requires_edit
     def _cycle_status(self, item_id: str):
         _cat, it = self._find_check_item(item_id)
         if not it:
@@ -2057,6 +2836,7 @@ class AuraApp:
         self.mark_dirty()
         self._fill_checklist(self._checklist_owner())
 
+    @requires_edit
     def _edit_check_text(self, item_id: str):
         node = self._checklist_owner()
         if not node:
@@ -2078,6 +2858,7 @@ class AuraApp:
             self.mark_dirty()
             self._fill_checklist(node)
 
+    @requires_edit
     def _edit_check_comment(self, item_id: str):
         _cat, it = self._find_check_item(item_id)
         if not it:
@@ -2088,6 +2869,7 @@ class AuraApp:
             self.mark_dirty()
             self._fill_checklist(self._checklist_owner())
 
+    @requires_edit
     def add_check_category(self):
         node = self._checklist_owner()
         if not node:
@@ -2099,6 +2881,7 @@ class AuraApp:
         self.mark_dirty()
         self._fill_checklist(node)
 
+    @requires_edit
     def add_check_item(self):
         node = self._checklist_owner()
         if not node:
@@ -2124,6 +2907,7 @@ class AuraApp:
         self.mark_dirty()
         self._fill_checklist(node)
 
+    @requires_edit
     def reset_checklist(self):
         node = self._checklist_owner()
         if not node:
@@ -2136,6 +2920,7 @@ class AuraApp:
         self.mark_dirty()
         self._fill_checklist(node)
 
+    @requires_edit
     def clear_checklist(self):
         node = self._checklist_owner()
         if not node:
@@ -2152,6 +2937,7 @@ class AuraApp:
         self.mark_dirty()
         self._fill_checklist(node)
 
+    @requires_edit
     def custom_checklist(self):
         node = self._checklist_owner()
         if not node:
@@ -2215,6 +3001,16 @@ class AuraApp:
 
     # ------------------------------------------------------------------ BOM
     def _fill_bom(self, kind, node):
+        self.tab_spec.set_node(kind, node)
+        self.tab_scheme.set_node(kind, node)
+        self._bom_pending = (kind, node)
+        self._refresh_visible_bom()
+
+    def _refresh_visible_bom(self, _event=None):
+        if self._bom_pending is None or self.tabs.select() != str(self.tab_bom):
+            return
+        kind, node = self._bom_pending
+        self._bom_pending = None
         self.bom_tree.delete(*self.bom_tree.get_children())
         if not node:
             return
@@ -2243,13 +3039,14 @@ class AuraApp:
         if not sel:
             return
         iid = sel[0]
-        if self.tree.exists(iid):
+        if self._reveal_tree_item(iid):
             self.tree.selection_set(iid)
             self.tree.see(iid)
             self.on_tree_select()
             self.tabs.select(self.tab_data)
 
     # ------------------------------------------------------------------ library
+    @requires_edit
     def open_library(self):
         if self._lib_win and self._lib_win.winfo_exists():
             self._lib_win.lift()

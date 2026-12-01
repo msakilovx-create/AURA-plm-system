@@ -215,7 +215,7 @@ def _build_node(el: ET.Element, by_id: dict[str, ET.Element], folder: Path, visi
     eid = _attr(el, "id") or str(id(el))
     if eid in visiting:
         info = _product_info(el, by_id)
-        part = new_part(info["name"] or eid)
+        part = new_part(info["name"] or eid, defer_checklist=True)
         part["productType"] = "Заимствованное"
         return part
     visiting.add(eid)
@@ -238,14 +238,14 @@ def _build_node(el: ET.Element, by_id: dict[str, ET.Element], folder: Path, visi
         children.append(_build_node(child_el, by_id, folder, visiting))
 
     if children or _is_assembly_type(info["item_type"], False):
-        node = new_assembly(info["name"])
+        node = new_assembly(info["name"], defer_checklist=True)
         for ch in children:
             if "assemblies" in ch and "parts" in ch:
                 node["assemblies"].append(ch)
             else:
                 node["parts"].append(ch)
     else:
-        node = new_part(info["name"])
+        node = new_part(info["name"], defer_checklist=True)
     node["designation"] = info["designation"]
     node["revision"] = info["revision"]
     node["qty"] = qty
@@ -335,7 +335,7 @@ def _parse_tcxml(root: ET.Element, folder: Path, source_name: str) -> dict:
         meta = items.get(iid, {"name": iid, "type": ""})
         kids = children_of.get(iid) or children_of.get("#" + iid) or []
         if kids:
-            node = new_assembly(meta["name"] or iid)
+            node = new_assembly(meta["name"] or iid, defer_checklist=True)
             for cid, cq in kids:
                 ch = make(cid, cq)
                 if "assemblies" in ch and "parts" in ch:
@@ -343,7 +343,7 @@ def _parse_tcxml(root: ET.Element, folder: Path, source_name: str) -> dict:
                 else:
                     node["parts"].append(ch)
         else:
-            node = new_part(meta["name"] or iid)
+            node = new_part(meta["name"] or iid, defer_checklist=True)
         node["designation"] = iid
         node["qty"] = qty
         node["notes"] = f"Teamcenter {iid}"
@@ -416,7 +416,8 @@ def parse_teamcenter_csv(text: str, folder: Path, source_name: str) -> dict:
             level = int(float(cell(row, "level", "1") or 1))
         except ValueError:
             level = 1
-        node = new_assembly(name) if _is_assembly_type(typ, False) else new_part(name)
+        factory = new_assembly if _is_assembly_type(typ, False) else new_part
+        node = factory(name, defer_checklist=True)
         node["designation"] = des
         node["revision"] = rev
         node["qty"] = qty

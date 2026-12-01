@@ -1,0 +1,10 @@
+{
+  "autodeskProduct": "Fusion360",
+  "type": "addin",
+  "id": "a5196b43-d4dc-4ec0-930d-1f9c7d8912e3",
+  "author": "AURA PLM",
+  "description": {"": "Reads the active assembly for AURA PLM"},
+  "version": "1.0.0",
+  "runOnStartup": true,
+  "supportedOS": "windows"
+}

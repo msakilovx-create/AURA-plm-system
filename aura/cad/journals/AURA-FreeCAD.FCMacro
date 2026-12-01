@@ -1,0 +1,20 @@
+import runpy
+from pathlib import Path
+
+import FreeCAD as App
+from PySide import QtCore, QtWidgets
+
+# FreeCAD supplies the name of the currently executing macro in __file__.
+folder = Path(__file__).resolve().parent
+respond = runpy.run_path(str(folder / "aura_bridge.py"))["respond"]
+read_active = runpy.run_path(str(folder / "freecad_active.py"))["read_active"]
+
+previous = getattr(App, "_aura_cad_timer", None)
+if previous is not None:
+    previous.stop()
+    previous.deleteLater()
+timer = QtCore.QTimer(QtWidgets.QApplication.instance())
+timer.timeout.connect(lambda: respond("freecad", lambda: read_active(App.ActiveDocument)))
+timer.start(400)
+App._aura_cad_timer = timer
+App.Console.PrintMessage("AURA PLM: FreeCAD connector is running.\n")

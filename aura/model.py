@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import time
 import uuid
+from functools import lru_cache
 from typing import Any, Optional
 
 PRODUCT_TYPES = [
@@ -37,7 +38,7 @@ STATUS_MARKS = {
 
 
 def uid(prefix: str) -> str:
-    return f"{prefix}_{int(time.time() * 1000):x}_{uuid.uuid4().hex[:6]}"
+    return f"{prefix}_{int(time.time() * 1000):x}_{uuid.uuid4().hex[:12]}"
 
 
 def new_item(text: str) -> dict:
@@ -52,7 +53,7 @@ def new_worker() -> dict:
     return {"id": uid("w"), "name": "", "role": "", "pay": 0, "time": "", "nick": ""}
 
 
-def new_part(name: str = "Новая деталь") -> dict:
+def new_part(name: str = "Новая деталь", *, defer_checklist: bool = False) -> dict:
     from .checklists import default_part_checklist
 
     return {
@@ -75,12 +76,16 @@ def new_part(name: str = "Новая деталь") -> dict:
         "specPos": 0,
         "qty": 1,
         "cost": 0,
+        "mass": 0,
+        "volume": 0,
+        "density": 0,
+        "massUnit": "кг",
         "workers": [new_worker()],
-        "checklist": default_part_checklist(),
+        **({"checklistTemplate": "part"} if defer_checklist else {"checklist": default_part_checklist()}),
     }
 
 
-def new_assembly(name: str = "Новая сборка") -> dict:
+def new_assembly(name: str = "Новая сборка", *, defer_checklist: bool = False) -> dict:
     from .checklists import default_assembly_checklist
 
     return {
@@ -100,8 +105,12 @@ def new_assembly(name: str = "Новая сборка") -> dict:
         "specPos": 0,
         "qty": 1,
         "cost": 0,
+        "mass": 0,
+        "volume": 0,
+        "density": 0,
+        "massUnit": "кг",
         "workers": [new_worker()],
-        "checklist": default_assembly_checklist(),
+        **({"checklistTemplate": "assembly"} if defer_checklist else {"checklist": default_assembly_checklist()}),
     }
 
 
@@ -158,7 +167,9 @@ def ensure_cad_files(owner: dict) -> dict:
             slot.setdefault("filePath", "")
     if not isinstance(cf.get("extra"), list):
         cf["extra"] = []
-    if not (cf["sw"].get("filePath") or "").strip() and (owner.get("filePath") or "").strip():
+    main_path = (owner.get("filePath") or "").strip()
+    native_path = (cf["native"].get("filePath") or "").strip()
+    if not (cf["sw"].get("filePath") or "").strip() and main_path and main_path != native_path:
         cf["sw"]["filePath"] = owner.get("filePath") or ""
         cf["sw"]["folderPath"] = owner.get("folderPath") or ""
     owner["cadFiles"] = cf
@@ -457,19 +468,40 @@ def checklist_stats(checklist: list) -> dict:
     return stats
 
 
+def _template_checklist(template):
+    from .checklists import default_assembly_checklist, default_part_checklist
+
+    return default_assembly_checklist() if template == "assembly" else default_part_checklist()
+
+
+def node_checklist(node: dict) -> list:
+    template = node.pop("checklistTemplate", None)
+    if template and "checklist" not in node:
+        node["checklist"] = _template_checklist(template)
+    return node.get("checklist") or []
+
+
+@lru_cache(maxsize=2)
+def _template_item_count(template):
+    return sum(len(category["items"]) for category in _template_checklist(template))
+
+
 def walk_checklists(node: dict, kind: str) -> dict:
-    stats = checklist_stats(node.get("checklist") or [])
-    if kind == "part":
-        return stats
-    for p in node.get("parts") or []:
-        stats = _add_stats(stats, walk_checklists(p, "part"))
-    for a in node.get("assemblies") or []:
-        stats = _add_stats(stats, walk_checklists(a, "assembly"))
+    stats = checklist_stats([])
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if current.get("checklistTemplate") and "checklist" not in current:
+            count = _template_item_count(current["checklistTemplate"])
+            stats["total"] += count
+            stats["pending"] += count
+        elif current.get("checklist"):
+            for key, value in checklist_stats(current["checklist"]).items():
+                stats[key] += value
+        if current is not node or kind != "part":
+            pending.extend(current.get("assemblies") or [])
+            pending.extend(current.get("parts") or [])
     return stats
-
-
-def _add_stats(a: dict, b: dict) -> dict:
-    return {k: a.get(k, 0) + b.get(k, 0) for k in ("total", "pass", "fail", "na", "pending")}
 
 
 def next_status(current: str) -> str:
@@ -487,6 +519,7 @@ def node_matches(node: dict, query: str) -> bool:
         node.get("designation"),
         node.get("material"),
         node.get("notes"),
+        node.get("mass"),
     ]
     return any(q in str(v or "").casefold() for v in fields)
 
@@ -547,6 +580,25 @@ def product_types(doc: dict) -> list[str]:
 def tree_label(kind: str, node: dict) -> str:
     name = str(node.get("name") or "без имени")
     extra = node.get("code") if kind == "project" else node.get("designation")
-    if extra:
-        return f"{name}  [{extra}]"
+    if extra and str(extra) != name:
+        name = f"{name}  [{extra}]"
+    try:
+        qty = int(node.get("qty") or 1)
+    except (TypeError, ValueError):
+        qty = 1
+    if kind != "project" and qty > 1:
+        name = f"{name}  ×{qty}"
     return name
+
+
+def add_library_material(doc: dict, name: str) -> None:
+    mat = str(name or "").strip()
+    if not mat:
+        return
+    lib = doc.setdefault("library", empty_library())
+    mats = lib.setdefault("materials", [])
+    for item in mats:
+        cur = item if isinstance(item, str) else (item or {}).get("name") or ""
+        if str(cur).strip().casefold() == mat.casefold():
+            return
+    mats.append(mat)

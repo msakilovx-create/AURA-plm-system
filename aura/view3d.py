@@ -356,6 +356,25 @@ def open_model(master, path: Path, title: str | None = None):
 
 
 def draw_mesh_preview(canvas: tk.Canvas, tris: list[tuple], ax=0.7, ay=0.55) -> None:
+    canvas.delete("mesh")
+    for points, color in _mesh_preview_faces(tris, canvas.winfo_width(), canvas.winfo_height(), ax, ay):
+        canvas.create_polygon(*points, fill=color, outline="", tags="mesh")
+
+
+def save_mesh_preview(source: Path, output: Path) -> None:
+    from PIL import Image, ImageDraw
+
+    tris = load_model(source)
+    if not tris:
+        raise ValueError("В модели нет граней для снимка.")
+    image = Image.new("RGB", (800, 600), "#1A2330")
+    draw = ImageDraw.Draw(image)
+    for points, color in _mesh_preview_faces(tris, *image.size, 0.7, 0.55):
+        draw.polygon(points, fill=color)
+    image.save(output)
+
+
+def _mesh_preview_faces(tris, w, h, ax, ay):
     if not tris:
         return
     xs, ys, zs = [], [], []
@@ -367,8 +386,6 @@ def draw_mesh_preview(canvas: tk.Canvas, tris: list[tuple], ax=0.7, ay=0.55) -> 
     cy = (min(ys) + max(ys)) / 2
     cz = (min(zs) + max(zs)) / 2
     span = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs), 1e-6)
-    w = int(canvas.winfo_width() or 180)
-    h = int(canvas.winfo_height() or 200)
     s = min(w, h) * 0.42 * (2.2 / span)
     ox, oy = w / 2, h / 2
     cy_, sy_ = math.cos(ay), math.sin(ay)
@@ -396,17 +413,13 @@ def draw_mesh_preview(canvas: tk.Canvas, tris: list[tuple], ax=0.7, ay=0.55) -> 
         shade = max(0.2, min(1.0, 0.3 + 0.8 * nz))
         faces.append(((z1 + z2 + z3) / 3, x1, y1, x2, y2, x3, y3, shade))
     faces.sort(key=lambda f: f[0])
-    canvas.delete("mesh")
     for _z, x1, y1, x2, y2, x3, y3, shade in faces:
         r = int(90 + 90 * shade)
         g = int(110 + 80 * shade)
         b = int(140 + 70 * shade)
-        canvas.create_polygon(
-            ox + x1 * s, oy - y1 * s,
-            ox + x2 * s, oy - y2 * s,
-            ox + x3 * s, oy - y3 * s,
-            fill=f"#{r:02x}{g:02x}{b:02x}", outline="", tags="mesh",
-        )
+        yield (ox + x1 * s, oy - y1 * s,
+               ox + x2 * s, oy - y2 * s,
+               ox + x3 * s, oy - y3 * s), f"#{r:02x}{g:02x}{b:02x}"
 
 
 def load_model_quiet(path: Path) -> list[tuple]:
